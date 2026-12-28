@@ -33,10 +33,19 @@ async function getJson(url, tries = 3) {
 
 const ymd = (ms) => new Date(ms).toISOString().slice(0, 10).replaceAll("-", "");
 
+// ESPN responde HTTP 400 a los rangos de fechas: se consulta un día a la vez.
 async function scoreboard(path, fromMs, toMs) {
-  const data = await getJson(`${BASE}/${path}/scoreboard?dates=${ymd(fromMs)}-${ymd(toMs)}&limit=1000`);
-  if (!Array.isArray(data.events)) throw new Error("scoreboard sin 'events' (¿cambió el formato?)");
-  return data.events.map((ev) => {
+  const days = [];
+  for (let t = fromMs; ymd(t) <= ymd(toMs); t += 86400e3) days.push(ymd(t));
+  const events = new Map();
+  for (let i = 0; i < days.length; i += 5) {
+    const pages = await Promise.all(days.slice(i, i + 5).map((d) => getJson(`${BASE}/${path}/scoreboard?dates=${d}`)));
+    for (const page of pages) {
+      if (!Array.isArray(page.events)) throw new Error("scoreboard sin 'events' (¿cambió el formato?)");
+      for (const ev of page.events) events.set(ev.id ?? `${ev.date}|${ev.name}`, ev);
+    }
+  }
+  return [...events.values()].map((ev) => {
     const comp = ev.competitions?.[0];
     const side = (h) => comp?.competitors?.find((c) => c.homeAway === h)?.team;
     return {
