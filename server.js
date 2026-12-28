@@ -1,4 +1,7 @@
 import express from "express";
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 
 const app = express();
 app.use(express.json({ limit: "50kb" }));
@@ -103,20 +106,54 @@ function rollDay() {
 
 /* ---------- Feed de contexto ---------- */
 
-async function loadFeed() {
-  if (!NEWS_FEED_URL) {
-    state.feed = { items: [], generatedAt: null, error: "Falta NEWS_FEED_URL" };
-    return state.feed;
-  }
+// El horario de GitHub Actions puede atrasarse horas: Render genera su propio feed cuando hace falta.
+const FEED_SCRIPT = fileURLToPath(new URL("./scripts/build-feed.mjs", import.meta.url));
+const LOCAL_FEED = "/tmp/cazamomios-feed.json";
+const FEED_REFRESH_MIN = num("FEED_REFRESH_MIN", 30);
+let lastBuild = 0;
+let building = null;
+
+function buildLocalFeed() {
+  if (building) return building;
+  if (Date.now() - lastBuild < FEED_REFRESH_MIN * 60000) return Promise.resolve();
+  lastBuild = Date.now();
+  building = new Promise((resolve) => {
+    execFile(process.execPath, [FEED_SCRIPT], { env: { ...env, FEED_OUT: LOCAL_FEED }, timeout: 180000 }, (err, stdout, stderr) => {
+      if (stdout) console.log(stdout.trim());
+      if (stderr) console.error(stderr.trim());
+      if (err) fail(`Generador local del feed: ${err.message.split("\n")[0]}`);
+      building = null;
+      resolve();
+    });
+  });
+  return building;
+}
+
+async function readRemoteFeed() {
+  if (!NEWS_FEED_URL) return null;
   try {
     const r = await fetch(NEWS_FEED_URL, { signal: AbortSignal.timeout(20000) });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const data = await r.json();
-    if (!Array.isArray(data?.items)) throw new Error("JSON sin 'items'");
-    state.feed = { items: data.items, generatedAt: data.generatedAt || null, error: null };
+    return await r.json();
   } catch (e) {
-    state.feed = { items: [], generatedAt: null, error: e.message };
-    fail(`Feed de contexto: ${e.message}`);
+    console.error(`Feed remoto: ${e.message}`);
+    return null;
+  }
+}
+
+const readLocalFeed = () => readFile(LOCAL_FEED, "utf8").then(JSON.parse).catch(() => null);
+const generatedMs = (f) => (Array.isArray(f?.items) && Date.parse(f.generatedAt)) || 0;
+
+async function loadFeed() {
+  const remote = await readRemoteFeed();
+  if (Date.now() - generatedMs(remote) > FEED_REFRESH_MIN * 60000) await buildLocalFeed();
+  const local = await readLocalFeed();
+  const best = generatedMs(local) > generatedMs(remote) ? local : remote;
+  if (generatedMs(best)) {
+    state.feed = { items: best.items, generatedAt: best.generatedAt, error: null, source: best === local ? "render" : "github" };
+  } else {
+    state.feed = { items: [], generatedAt: null, error: "Sin feed (ni GitHub ni generador local)" };
+    fail(state.feed.error);
   }
   return state.feed;
 }
@@ -474,6 +511,7 @@ app.get("/health", (_req, res) => {
     today: { day: state.day, unitsSent: state.units, maxUnits: DAILY_MAX_UNITS },
     quota: { usedToday: state.credits, dailyBudget: DAILY_CREDIT_BUDGET, remaining: state.quotaRemaining, pausedUntil: state.pausedUntil > Date.now() ? new Date(state.pausedUntil).toISOString() : null },
     lastScanAt: state.lastScanAt,
+    feed: { source: state.feed.source || null, generatedAt: state.feed.generatedAt, games: state.feed.items.length, error: state.feed.error },
     lastCycle: state.lastCycle,
     lastAlertAt: state.lastAlertAt,
     lastError: state.lastError,
