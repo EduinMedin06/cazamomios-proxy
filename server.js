@@ -16,6 +16,13 @@ const contextCache = new Map();
 const impliedProb = (odds) =>
   odds > 0 ? 100 / (odds + 100) : Math.abs(odds) / (Math.abs(odds) + 100);
 
+function median(values) {
+  if (!values.length) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 !== 0 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
 async function fetchContextNotes() {
   if (!NEWS_FEED_URL) return [];
   try {
@@ -85,18 +92,64 @@ function calcStake({ bankroll, edgePct, ctx }) {
 }
 
 async function sendTelegram(text) {
-  if (!TG_TOKEN || !TG_CHAT_ID) return;
+  if (!TG_TOKEN || !TG_CHAT_ID) {
+    console.error("Telegram skipped: falta TG_BOT_TOKEN o TG_CHAT_ID");
+    return { ok: false, error: "Missing TG credentials" };
+  }
+
   const r = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: TG_CHAT_ID, text, parse_mode: "HTML" }),
   });
-  if (!r.ok) console.error("Telegram error:", await r.text());
+
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || !data.ok) {
+    console.error("Telegram error:", JSON.stringify(data));
+    return { ok: false, data };
+  }
+  return { ok: true, data };
 }
 
 app.get("/health", (_req, res) =>
   res.json({ ok: true, bankroll: DEFAULT_BANKROLL, unitSize: DEFAULT_BANKROLL / 10 })
 );
+
+app.get("/test-tg", async (_req, res) => {
+  const result = await sendTelegram(
+    `<b>CazaMomios</b>: prueba de conexión OK\nBank: $${DEFAULT_BANKROLL} | 1u = $${DEFAULT_BANKROLL / 10}`
+  );
+  res.status(result.ok ? 200 : 500).json(result);
+});
+
+app.get("/debug-scan", async (_req, res) => {
+  if (!ODDS_API_KEY) {
+    return res.status(400).json({ ok: false, error: "Falta ODDS_API_KEY" });
+  }
+  const summary = [];
+  for (const sportKey of ["basketball_nba", "americanfootball_nfl"]) {
+    const url =
+      `https://api.the-odds-api.com/v4/sports/${sportKey}/odds` +
+      `?apiKey=${ODDS_API_KEY}&regions=us&markets=h2h&oddsFormat=american`;
+    const r = await fetch(url);
+    const remaining = r.headers.get("x-requests-remaining");
+    const body = await r.json().catch(() => ({}));
+    summary.push({
+      sportKey,
+      status: r.status,
+      remainingRequests: remaining,
+      gamesCount: Array.isArray(body) ? body.length : 0,
+      error: Array.isArray(body) ? null : body,
+    });
+  }
+  res.json({
+    ok: true,
+    hasTgToken: Boolean(TG_TOKEN),
+    hasTgChatId: Boolean(TG_CHAT_ID),
+    pollSeconds: POLL_SECONDS,
+    summary,
+  });
+});
 
 app.post("/api/context", (req, res) => {
   const { eventKey, injuriesOut = [], restEdge = 0, homeEdge = 0, patternMatch = true } = req.body;
@@ -177,7 +230,10 @@ app.post("/api/check-outlier", async (req, res) => {
 });
 
 async function scanLoop() {
-  if (!ODDS_API_KEY) return;
+  if (!ODDS_API_KEY) {
+    console.error("Scan skipped: falta ODDS_API_KEY");
+    return;
+  }
   const feedItems = await fetchContextNotes();
 
   for (const sportKey of ["basketball_nba", "americanfootball_nfl"]) {
@@ -186,10 +242,14 @@ async function scanLoop() {
         `https://api.the-odds-api.com/v4/sports/${sportKey}/odds` +
         `?apiKey=${ODDS_API_KEY}&regions=us&markets=h2h&oddsFormat=american`;
       const r = await fetch(url);
-      if (!r.ok) continue;
+      if (!r.ok) {
+        console.error(`Odds API error (${sportKey}): ${r.status} ${await r.text()}`);
+        continue;
+      }
       const games = await r.json();
+      console.log(`Scan ${sportKey}: ${Array.isArray(games) ? games.length : 0} juegos`);
 
-      for (const g of games.slice(0, 8)) {
+      for (const g of (games || []).slice(0, 8)) {
         const matchLabel = `${g.away_team} @ ${g.home_team}`;
         const cached = contextCache.get(matchLabel.toLowerCase()) || {};
         const feedMatch = feedItems.find((it) =>
@@ -223,12 +283,17 @@ async function scanLoop() {
           const sorted = [...list].sort((a, b) => a.price - b.price);
           const min = sorted[0];
           const max = sorted[sorted.length - 1];
-          const diffProb = (impliedProb(min.price) - impliedProb(max.price)) * 100;
-          const stake = calcStake({ bankroll: DEFAULT_BANKROLL, edgePct: diffProb, ctx });
+          const medOdds = median(sorted.map((x) => x.price));
 
+          const pMax = impliedProb(max.price);
+          const pMed = impliedProb(medOdds);
+          const edgePct = pMax > 0 ? ((pMed - pMax) / pMax) * 100 : 0;
+
+          const stake = calcStake({ bankroll: DEFAULT_BANKROLL, edgePct, ctx });
           const alertKey = `scan|${g.id}|${name}|${max.price}`;
+
           if (
-            diffProb >= 9 &&
+            edgePct >= 8 &&
             stake.units > 0 &&
             Date.now() - (sentAlerts.get(alertKey) || 0) > 30 * 60 * 1000
           ) {
@@ -237,8 +302,8 @@ async function scanLoop() {
               `<b>Dispersión Filtrada</b>\n` +
                 `${matchLabel}\n` +
                 `Selección: <b>${name}</b>\n` +
-                `Mejor: <b>${max.price}</b> (${max.book}) vs Mín: <b>${min.price}</b> (${min.book})\n` +
-                `Contexto: ${ctx.reasons.join(" · ") || "Base"}\n` +
+                `Mejor: <b>${max.price}</b> (${max.book}) vs Mediana: <b>${medOdds}</b> | Mín: <b>${min.price}</b>\n` +
+                `Edge est.: <b>${edgePct.toFixed(1)}%</b> | Contexto: ${ctx.reasons.join(" · ") || "Base"}\n` +
                 `Sugerido: <b>${stake.units}u ($${stake.amountMxn} MXN)</b>`
             );
           }
@@ -253,5 +318,6 @@ async function scanLoop() {
 const port = process.env.PORT || 3001;
 app.listen(port, () => {
   console.log(`Proxy activo en :${port} | Bank: $${DEFAULT_BANKROLL}`);
+  scanLoop();
   setInterval(scanLoop, POLL_SECONDS * 1000);
 });
