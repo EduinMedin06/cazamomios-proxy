@@ -10,7 +10,8 @@ const POLL_SECONDS = Number(process.env.POLL_SECONDS || 600);
 const DEFAULT_BANKROLL = Number(process.env.BANKROLL_MXN || 600);
 const NEWS_FEED_URL = process.env.NEWS_FEED_URL || "";
 const INJURY_MAX_AGE_MIN = Number(process.env.INJURY_MAX_AGE_MIN || 90);
-const STRICT_VERIFIED = process.env.STRICT_VERIFIED !== "false"; // true por defecto
+const STRICT_VERIFIED = process.env.STRICT_VERIFIED !== "false";
+const ENABLE_EVENT_PROPS = process.env.ENABLE_EVENT_PROPS === "true";
 
 const sentAlerts = new Map();
 const contextCache = new Map();
@@ -25,9 +26,11 @@ function median(values) {
   return s.length % 2 !== 0 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
-const MARKETS_BY_SPORT = {
-  basketball_nba: ["h2h", "spreads", "player_points", "player_rebounds", "player_assists"],
-  americanfootball_nfl: ["h2h", "spreads", "player_pass_yds", "player_rush_yds", "player_reception_yds"],
+const BASE_MARKETS = "h2h,spreads";
+
+const PROP_MARKETS_BY_SPORT = {
+  basketball_nba: ["player_points", "player_rebounds", "player_assists"],
+  americanfootball_nfl: ["player_pass_yds", "player_rush_yds", "player_reception_yds"],
 };
 
 function parseTimestampMs(val) {
@@ -103,7 +106,7 @@ function resolveContext(game, feedItems) {
   };
 }
 
-function evaluatePickContext({ game, ctx, marketKey, outcome }) {
+function evaluatePickContext({ game, ctx, outcome }) {
   const homeLower = normalizeEventKey(game.home_team);
   const awayLower = normalizeEventKey(game.away_team);
   const ref = normalizeEventKey(outcome.description || outcome.name);
@@ -226,6 +229,7 @@ app.get("/health", (_req, res) =>
     bankroll: DEFAULT_BANKROLL,
     unitSize: DEFAULT_BANKROLL / 10,
     strictVerified: STRICT_VERIFIED,
+    enableEventProps: ENABLE_EVENT_PROPS,
     injuryMaxAgeMin: INJURY_MAX_AGE_MIN,
   })
 );
@@ -267,6 +271,7 @@ app.get("/verify-status", async (_req, res) => {
       const ctx = resolveContext(g, feedItems);
       report.push({
         sportKey,
+        id: g.id,
         match: ctx.matchLabel,
         commenceTime: g.commence_time,
         verifiedFresh: ctx.isFresh,
@@ -275,27 +280,90 @@ app.get("/verify-status", async (_req, res) => {
       });
     }
   }
-  res.json({ ok: true, strictVerified: STRICT_VERIFIED, report });
+  res.json({ ok: true, strictVerified: STRICT_VERIFIED, enableEventProps: ENABLE_EVENT_PROPS, report });
 });
+
+function collectGroupedMarkets(bookmakers = []) {
+  const grouped = new Map();
+  for (const bm of bookmakers) {
+    for (const m of bm.markets || []) {
+      for (const o of m.outcomes || []) {
+        const key = `${m.key}|${o.name}|${o.description || ""}|${o.point ?? ""}`;
+        if (!grouped.has(key)) grouped.set(key, { marketKey: m.key, outcome: o, entries: [] });
+        grouped.get(key).entries.push({ price: o.price, book: bm.title });
+      }
+    }
+  }
+  return grouped;
+}
+
+async function evaluateAndAlertGrouped({ game, ctx, grouped, now }) {
+  for (const [key, item] of grouped.entries()) {
+    if (item.entries.length < 3) continue;
+    const sorted = [...item.entries].sort((a, b) => a.price - b.price);
+    const min = sorted[0];
+    const max = sorted[sorted.length - 1];
+    const medOdds = median(sorted.map((x) => x.price));
+
+    const pMax = impliedProb(max.price);
+    const pMed = impliedProb(medOdds);
+    const edgePct = pMax > 0 ? ((pMed - pMax) / pMax) * 100 : 0;
+    if (edgePct < 8) continue;
+
+    const pickCtx = evaluatePickContext({ game, ctx, outcome: item.outcome });
+    if (STRICT_VERIFIED && !pickCtx.verified) continue;
+
+    const stake = calcStake({ bankroll: DEFAULT_BANKROLL, edgePct, pickCtx });
+    if (stake.units <= 0) continue;
+
+    const alertKey = `straight|${game.id}|${key}|${max.price}`;
+    if (now - (sentAlerts.get(alertKey) || 0) < 45 * 60 * 1000) continue;
+    sentAlerts.set(alertKey, now);
+
+    await sendTelegram(
+      `<b>CazaMomios DERECHA VERIFICADA</b>\n` +
+        `<b>${ctx.matchLabel}</b>\n` +
+        `<b>${formatPickLabel(item.marketKey, item.outcome)}</b>\n` +
+        `Mejor: <b>${max.price}</b> (${max.book}) | Mediana: <b>${medOdds}</b> | Mín: <b>${min.price}</b>\n` +
+        `Edge: <b>${edgePct.toFixed(1)}%</b> | Score: <b>${pickCtx.score}</b>\n` +
+        `Revisión: ${pickCtx.reasons.join(" · ")}\n` +
+        `Stake: <b>${stake.units}u ($${stake.amountMxn} MXN)</b>`
+    );
+  }
+}
+
+async function fetchEventProps(sportKey, eventId) {
+  const markets = (PROP_MARKETS_BY_SPORT[sportKey] || []).join(",");
+  if (!markets) return null;
+  const url =
+    `https://api.the-odds-api.com/v4/sports/${sportKey}/events/${eventId}/odds` +
+    `?apiKey=${ODDS_API_KEY}&regions=us&markets=${markets}&oddsFormat=american`;
+  const r = await fetch(url);
+  if (!r.ok) {
+    console.error(`Event props error (${sportKey}/${eventId}): ${r.status}`);
+    return null;
+  }
+  return r.json();
+}
 
 async function scanLoop() {
   if (!ODDS_API_KEY) return;
   const feedItems = await fetchContextNotes();
   const now = Date.now();
-  const minLeadMs = 10 * 60 * 1000; // no alertar a menos de 10 min del inicio
+  const minLeadMs = 10 * 60 * 1000;
 
   for (const sportKey of ["basketball_nba", "americanfootball_nfl"]) {
     try {
-      const markets = (MARKETS_BY_SPORT[sportKey] || ["h2h"]).join(",");
       const url =
         `https://api.the-odds-api.com/v4/sports/${sportKey}/odds` +
-        `?apiKey=${ODDS_API_KEY}&regions=us&markets=${markets}&oddsFormat=american`;
+        `?apiKey=${ODDS_API_KEY}&regions=us&markets=${BASE_MARKETS}&oddsFormat=american`;
       const r = await fetch(url);
       if (!r.ok) {
         console.error(`Odds API error (${sportKey}): ${r.status}`);
         continue;
       }
       const games = await r.json();
+      console.log(`Scan ${sportKey}: ${Array.isArray(games) ? games.length : 0} juegos`);
 
       for (const g of games || []) {
         const startMs = parseTimestampMs(g.commence_time);
@@ -304,53 +372,15 @@ async function scanLoop() {
         const ctx = resolveContext(g, feedItems);
         if (STRICT_VERIFIED && !ctx.isFresh) continue;
 
-        const grouped = new Map();
-        for (const bm of g.bookmakers || []) {
-          for (const m of bm.markets || []) {
-            for (const o of m.outcomes || []) {
-              const key = `${m.key}|${o.name}|${o.description || ""}|${o.point ?? ""}`;
-              if (!grouped.has(key)) grouped.set(key, { marketKey: m.key, outcome: o, entries: [] });
-              grouped.get(key).entries.push({ price: o.price, book: bm.title });
-            }
+        const baseGrouped = collectGroupedMarkets(g.bookmakers);
+        await evaluateAndAlertGrouped({ game: g, ctx, grouped: baseGrouped, now });
+
+        if (ENABLE_EVENT_PROPS && g.id) {
+          const evData = await fetchEventProps(sportKey, g.id);
+          if (evData?.bookmakers) {
+            const propGrouped = collectGroupedMarkets(evData.bookmakers);
+            await evaluateAndAlertGrouped({ game: g, ctx, grouped: propGrouped, now });
           }
-        }
-
-        for (const [key, item] of grouped.entries()) {
-          if (item.entries.length < 3) continue;
-          const sorted = [...item.entries].sort((a, b) => a.price - b.price);
-          const min = sorted[0];
-          const max = sorted[sorted.length - 1];
-          const medOdds = median(sorted.map((x) => x.price));
-
-          const pMax = impliedProb(max.price);
-          const pMed = impliedProb(medOdds);
-          const edgePct = pMax > 0 ? ((pMed - pMax) / pMax) * 100 : 0;
-          if (edgePct < 8) continue;
-
-          const pickCtx = evaluatePickContext({
-            game: g,
-            ctx,
-            marketKey: item.marketKey,
-            outcome: item.outcome,
-          });
-          if (STRICT_VERIFIED && !pickCtx.verified) continue;
-
-          const stake = calcStake({ bankroll: DEFAULT_BANKROLL, edgePct, pickCtx });
-          if (stake.units <= 0) continue;
-
-          const alertKey = `straight|${g.id}|${key}|${max.price}`;
-          if (now - (sentAlerts.get(alertKey) || 0) < 45 * 60 * 1000) continue;
-          sentAlerts.set(alertKey, now);
-
-          await sendTelegram(
-            `<b>CazaMomios DERECHA VERIFICADA</b>\n` +
-              `<b>${ctx.matchLabel}</b>\n` +
-              `<b>${formatPickLabel(item.marketKey, item.outcome)}</b>\n` +
-              `Mejor: <b>${max.price}</b> (${max.book}) | Mediana: <b>${medOdds}</b> | Mín: <b>${min.price}</b>\n` +
-              `Edge: <b>${edgePct.toFixed(1)}%</b> | Score: <b>${pickCtx.score}</b>\n` +
-              `Revisión: ${pickCtx.reasons.join(" · ")}\n` +
-              `Stake: <b>${stake.units}u ($${stake.amountMxn} MXN)</b>`
-          );
         }
       }
     } catch (e) {
@@ -361,7 +391,9 @@ async function scanLoop() {
 
 const port = process.env.PORT || 3001;
 app.listen(port, () => {
-  console.log(`Proxy activo en :${port} | Bank: $${DEFAULT_BANKROLL} | STRICT_VERIFIED=${STRICT_VERIFIED}`);
+  console.log(
+    `Proxy activo en :${port} | Bank: $${DEFAULT_BANKROLL} | STRICT_VERIFIED=${STRICT_VERIFIED} | PROPS=${ENABLE_EVENT_PROPS}`
+  );
   scanLoop();
   setInterval(scanLoop, POLL_SECONDS * 1000);
 });
