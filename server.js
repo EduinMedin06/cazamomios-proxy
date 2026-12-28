@@ -299,6 +299,23 @@ function selectCandidates(game, ctx, bookmakers, stats) {
 
 const unitsFor = (edge) => (edge >= 7 ? 1.5 : edge >= 4 ? 1 : 0.5);
 
+function standingsText(c) {
+  const ctx = c.ctx;
+  if (!ctx?.standings) return "";
+  const line = (side, team) => {
+    const t = ctx.standings[side] || {};
+    const parts = [t.record, t.seed ? `#${t.seed} ${t.conference || ""}`.trim() : null, t.status].filter(Boolean);
+    return `${esc(team)}: ${esc(parts.join(", ") || "sin datos")}`;
+  };
+  const decided = ["home", "away"].some((s) => ctx.standings[s]?.status);
+  return (
+    `Tabla: ${line("away", c.game.away_team)} | ${line("home", c.game.home_team)}\n` +
+    (ctx.lateSeason
+      ? `⚠️ <b>Cierre de temporada NFL${decided ? ": hay equipo ya clasificado o eliminado" : ""}</b>. Confirma que jueguen los titulares\n`
+      : "")
+  );
+}
+
 function pickLabel(c) {
   if (c.marketKey === "h2h") return `Derecha Ganador: ${c.name}`;
   if (c.marketKey === "spreads") return `Derecha Spread: ${c.name} ${fmtOdds(c.point)}`;
@@ -360,6 +377,7 @@ async function sendAlerts(candidates) {
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
         `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b> | Score: ${c.score}\n` +
         `Tómala solo si tu casa paga <b>${fmtOdds(minAccept)}</b> o mejor, con la misma línea\n` +
+        standingsText(c) +
         `Revisión: ${esc(c.reasons.join(" · "))}\n` +
         `Stake: <b>${units}u ($${(units * UNIT).toFixed(0)} MXN)</b> | Hoy: ${state.units + units}/${DAILY_MAX_UNITS}u`
     );
@@ -532,6 +550,8 @@ app.get("/verify-status", async (_req, res) => {
       inAlertWindow: Date.parse(it.commenceTime) - Date.now() <= WINDOW_HOURS * 3600e3,
       teamCheck: it.teamCheck,
       restBySide: it.restBySide,
+      standings: it.standings,
+      lateSeason: it.lateSeason,
       injuriesBySide: it.injuriesBySide,
     }));
   res.json({ ok: !feed.error, feedError: feed.error, generatedAt: feed.generatedAt, strictVerified: STRICT_VERIFIED, games: report.length, report });

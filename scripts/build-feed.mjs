@@ -47,8 +47,15 @@ async function scoreboard(path, fromMs, toMs) {
   }
   return [...events.values()].map((ev) => {
     const comp = ev.competitions?.[0];
-    const side = (h) => comp?.competitors?.find((c) => c.homeAway === h)?.team;
+    const competitor = (h) => comp?.competitors?.find((c) => c.homeAway === h);
+    const side = (h) => competitor(h)?.team;
+    const record = (h) => {
+      const list = competitor(h)?.records || [];
+      return (list.find((r) => r.type === "total") || list[0])?.summary || null;
+    };
     return {
+      seasonType: ev.season?.type ?? null,
+      records: { home: record("home"), away: record("away") },
       date: ev.date,
       state: ev.status?.type?.state,
       home: side("home"),
@@ -72,6 +79,29 @@ async function leagueInjuries(path) {
     byTeam.set(String(t.id), list);
   }
   return byTeam;
+}
+
+// Tabla por conferencia. Es informativa: si falla, el partido se publica sin ella.
+async function standings(path) {
+  try {
+    const data = await getJson(`${BASE.replace("/apis/site/v2/", "/apis/v2/")}/${path}/standings`);
+    const table = new Map();
+    for (const conf of data.children || []) {
+      for (const e of conf.standings?.entries || []) {
+        const stat = (n) => e.stats?.find((x) => x.name === n);
+        const mark = String(stat("clincher")?.displayValue || "").toLowerCase();
+        table.set(String(e.team?.id), {
+          conference: conf.abbreviation || conf.name,
+          seed: stat("playoffSeed")?.value ?? null,
+          status: mark === "e" ? "eliminado" : /^(x|y|z|\*)$/.test(mark) ? "clasificado" : null,
+        });
+      }
+    }
+    return table;
+  } catch (e) {
+    console.error(`Tabla no disponible (${path}): ${e.message}`);
+    return new Map();
+  }
 }
 
 async function roster(path, teamId) {
@@ -133,6 +163,7 @@ function teamCheck(sportKey, injured, starterMap) {
 
 async function buildSport(sport) {
   const now = Date.now();
+  const table = await standings(sport.path);
   const [upcoming, history, injuries] = await Promise.all([
     scoreboard(sport.path, now - 86400e3, now + sport.aheadDays * 86400e3),
     scoreboard(sport.path, now - sport.backDays * 86400e3, now),
@@ -158,10 +189,13 @@ async function buildSport(sport) {
         restBySide: { home: 0, away: 0 },
         restKnown: true,
         teamCheck: {},
+        standings: {},
+        lateSeason: false,
         players: {},
       };
       for (const side of ["home", "away"]) {
         const id = g[side].id;
+        item.standings[side] = { record: g.records[side], ...table.get(String(id)) };
         const [names, starterMap] = await teamData(id);
         const injured = injuries.get(String(id)) || [];
         item.injuriesBySide[side] = injured.map((i) => `${i.name} (${i.pos || "?"}, ${i.status})`);
@@ -172,6 +206,12 @@ async function buildSport(sport) {
         for (const n of names) item.players[norm(n)] = { side, status: null };
         for (const i of injured) item.players[norm(i.name)] = { side, status: i.status };
       }
+      // Semanas finales de temporada regular NFL: posibles titulares en descanso
+      const d = new Date(g.date);
+      const month = d.getUTCMonth();
+      item.lateSeason =
+        sport.key === "americanfootball_nfl" && g.seasonType === 2 &&
+        ((month === 11 && d.getUTCDate() >= 24) || month === 0);
       items.push(item);
     } catch (e) {
       console.error(`Omitido ${g.away.displayName} @ ${g.home.displayName}: ${e.message}`);
