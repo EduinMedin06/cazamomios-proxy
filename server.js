@@ -227,6 +227,13 @@ function evaluatePick(game, ctx, c) {
     reasons.push(`Parte hace ${ageMinutes(ctx)}m`);
   }
 
+  // Desempate: diferencia de puntos (ataque menos defensa) contra la del rival
+  if (side && !c.isProp) {
+    const net = (s) => (ctx?.standings?.[s]?.scored ?? NaN) - (ctx?.standings?.[s]?.allowed ?? NaN);
+    const diff = net(side) - net(side === "home" ? "away" : "home");
+    if (Number.isFinite(diff)) score += Math.round(Math.max(-10, Math.min(10, diff)));
+  }
+
   if (!ctx || !isFresh(ctx)) {
     if (STRICT_VERIFIED) blocked ||= "sin reporte fresco";
     else {
@@ -317,6 +324,26 @@ function standingsText(c) {
   );
 }
 
+function matchupText(c) {
+  const ctx = c.ctx;
+  if (!ctx?.standings) return "";
+  return ["away", "home"]
+    .map((side) => {
+      const team = side === "home" ? c.game.home_team : c.game.away_team;
+      const t = ctx.standings[side] || {};
+      const num1 = (v) => (Number.isFinite(v) ? v.toFixed(1) : "?");
+      const stars = (ctx.leaders?.[side] || []).map((l) => {
+        const status = ctx.players?.[norm(l.name)]?.status;
+        return `${l.stat}: ${l.name} ${l.value || ""}${status ? ` ⚠️${status}` : ""}`;
+      });
+      return (
+        `${esc(team)}: anota ${num1(t.scored)} (#${t.offRank ?? "?"}), permite ${num1(t.allowed)} (#${t.defRank ?? "?"} defensa)\n` +
+        (stars.length ? `  ${esc(stars.join(" · "))}\n` : "")
+      );
+    })
+    .join("");
+}
+
 function pickLabel(c) {
   if (c.marketKey === "h2h") return `Derecha Ganador: ${c.name}`;
   if (c.marketKey === "spreads") return `Derecha Spread: ${c.name} ${fmtOdds(c.point)}`;
@@ -379,6 +406,7 @@ async function sendAlerts(candidates) {
         `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b> | Score: ${c.score}\n` +
         `Tómala solo si tu casa paga <b>${fmtOdds(minAccept)}</b> o mejor, con la misma línea\n` +
         standingsText(c) +
+        matchupText(c) +
         `Revisión: ${esc(c.reasons.join(" · "))}\n` +
         `Stake: <b>${units}u ($${(units * UNIT).toFixed(0)} MXN)</b> | Hoy: ${state.units + units}/${DAILY_MAX_UNITS}u`
     );
@@ -552,6 +580,7 @@ app.get("/verify-status", async (_req, res) => {
       teamCheck: it.teamCheck,
       restBySide: it.restBySide,
       standings: it.standings,
+      leaders: it.leaders,
       lateSeason: it.lateSeason,
       injuriesBySide: it.injuriesBySide,
     }));

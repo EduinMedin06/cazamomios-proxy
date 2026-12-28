@@ -34,6 +34,14 @@ async function getJson(url, tries = 3) {
 const ymd = (ms) => new Date(ms).toISOString().slice(0, 10).replaceAll("-", "");
 
 // ESPN responde HTTP 400 a los rangos de fechas: se consulta un día a la vez.
+// Líderes de temporada del equipo (quién concentra puntos, pases, yardas)
+const leaders = (competitor) =>
+  (competitor?.leaders || [])
+    .filter((c) => !/rating/i.test(c.name || ""))
+    .map((c) => ({ stat: c.shortDisplayName || c.abbreviation || c.name, name: c.leaders?.[0]?.athlete?.displayName, value: c.leaders?.[0]?.displayValue }))
+    .filter((l) => l.name)
+    .slice(0, 3);
+
 async function scoreboard(path, fromMs, toMs) {
   const days = [];
   for (let t = fromMs; ymd(t) <= ymd(toMs); t += 86400e3) days.push(ymd(t));
@@ -56,6 +64,7 @@ async function scoreboard(path, fromMs, toMs) {
     return {
       seasonType: ev.season?.type ?? null,
       records: { home: record("home"), away: record("away") },
+      leaders: { home: leaders(competitor("home")), away: leaders(competitor("away")) },
       date: ev.date,
       state: ev.status?.type?.state,
       home: side("home"),
@@ -90,12 +99,24 @@ async function standings(path) {
       for (const e of conf.standings?.entries || []) {
         const stat = (n) => e.stats?.find((x) => x.name === n);
         const mark = String(stat("clincher")?.displayValue || "").toLowerCase();
+        const games = ["wins", "losses", "ties"].reduce((a, n) => a + (stat(n)?.value || 0), 0);
+        const perGame = (avg, total) =>
+          stat(avg)?.value ?? (games && stat(total) ? stat(total).value / games : null);
         table.set(String(e.team?.id), {
+          scored: perGame("avgPointsFor", "pointsFor"),
+          allowed: perGame("avgPointsAgainst", "pointsAgainst"),
           conference: conf.abbreviation || conf.name,
           seed: stat("playoffSeed")?.value ?? null,
           status: mark === "e" ? "eliminado" : /^(x|y|z|\*)$/.test(mark) ? "clasificado" : null,
         });
       }
+    }
+    // Lugar en la liga: defensa 1 = la que menos puntos permite; ataque 1 = el que más anota
+    for (const [field, rankField, dir] of [["allowed", "defRank", 1], ["scored", "offRank", -1]]) {
+      [...table.values()]
+        .filter((t) => Number.isFinite(t[field]))
+        .sort((a, b) => dir * (a[field] - b[field]))
+        .forEach((t, i) => (t[rankField] = i + 1));
     }
     return table;
   } catch (e) {
@@ -190,12 +211,14 @@ async function buildSport(sport) {
         restKnown: true,
         teamCheck: {},
         standings: {},
+        leaders: {},
         lateSeason: false,
         players: {},
       };
       for (const side of ["home", "away"]) {
         const id = g[side].id;
         item.standings[side] = { record: g.records[side], ...table.get(String(id)) };
+        item.leaders[side] = g.leaders[side];
         const [names, starterMap] = await teamData(id);
         const injured = injuries.get(String(id)) || [];
         item.injuriesBySide[side] = injured.map((i) => `${i.name} (${i.pos || "?"}, ${i.status})`);
