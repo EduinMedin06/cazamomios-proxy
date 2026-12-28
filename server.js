@@ -33,6 +33,7 @@ const MIN_EDGE_BASE = num("MIN_EDGE_BASE", 2); // % de valor esperado sin vig
 const MIN_EDGE_PROP = num("MIN_EDGE_PROP", 4);
 const MIN_BOOKS = num("MIN_BOOKS", 3);
 const MAX_PROB = num("MAX_PROB", 0.8); // descarta favoritos que casi no pagan
+const MIN_PROB = num("MIN_PROB", 0.65); // solo picks de alta probabilidad de consenso
 const COOLDOWN_MIN = num("COOLDOWN_MIN", 720);
 const MIN_LEAD_MIN = num("MIN_LEAD_MIN", 10);
 
@@ -286,7 +287,7 @@ function selectCandidates(game, ctx, bookmakers, stats) {
   const out = [];
   for (const c of buildCandidates(bookmakers)) {
     const minEdge = c.isProp ? MIN_EDGE_PROP : MIN_EDGE_BASE;
-    if (c.edgePct < minEdge || c.pMed > MAX_PROB) continue;
+    if (c.edgePct < minEdge || c.pMed > MAX_PROB || c.pMed < MIN_PROB) continue;
     const check = evaluatePick(game, ctx, c);
     if (check.blocked) {
       stats.blocked[check.blocked] = (stats.blocked[check.blocked] || 0) + 1;
