@@ -1,0 +1,194 @@
+// Genera feed.json con bajas, descanso y roster desde los endpoints públicos (no oficiales) de ESPN.
+// Regla: si un dato no se puede leer, el partido NO se publica (el bot lo bloquea). Nada se inventa.
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+
+const BASE = process.env.ESPN_BASE || "https://site.api.espn.com/apis/site/v2/sports";
+const OUT = process.env.FEED_OUT || "out/feed.json";
+
+const SPORTS = [
+  { key: "basketball_nba", path: "basketball/nba", aheadDays: 2, backDays: 10 },
+  { key: "americanfootball_nfl", path: "football/nfl", aheadDays: 8, backDays: 17 },
+];
+
+const norm = (s) =>
+  String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+    .replace(/[.'’]/g, "").replace(/\b(jr|sr|ii|iii|iv|v)\b/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+
+const OUT_STATUS = /^(out|doubtful|injured reserve|ir|suspension|suspended|physically unable|pup|non football)/i;
+const DOUBT_STATUS = /^(questionable|day-to-day|day to day)/i;
+
+async function getJson(url, tries = 3) {
+  for (let i = 1; ; i++) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return await r.json();
+    } catch (e) {
+      if (i >= tries) throw new Error(`${e.message} en ${url}`);
+      await new Promise((res) => setTimeout(res, 1500 * i));
+    }
+  }
+}
+
+const ymd = (ms) => new Date(ms).toISOString().slice(0, 10).replaceAll("-", "");
+
+async function scoreboard(path, fromMs, toMs) {
+  const data = await getJson(`${BASE}/${path}/scoreboard?dates=${ymd(fromMs)}-${ymd(toMs)}&limit=1000`);
+  if (!Array.isArray(data.events)) throw new Error("scoreboard sin 'events' (¿cambió el formato?)");
+  return data.events.map((ev) => {
+    const comp = ev.competitions?.[0];
+    const side = (h) => comp?.competitors?.find((c) => c.homeAway === h)?.team;
+    return {
+      date: ev.date,
+      state: ev.status?.type?.state,
+      home: side("home"),
+      away: side("away"),
+    };
+  }).filter((g) => g.date && g.home?.id && g.away?.id);
+}
+
+async function leagueInjuries(path) {
+  const data = await getJson(`${BASE}/${path}/injuries`);
+  if (!Array.isArray(data.injuries) || data.injuries.length === 0) {
+    throw new Error("reporte de lesiones vacío o con formato distinto");
+  }
+  const byTeam = new Map();
+  for (const t of data.injuries) {
+    const list = (t.injuries || []).map((i) => ({
+      name: i.athlete?.displayName,
+      pos: i.athlete?.position?.abbreviation || "",
+      status: i.status || i.type?.description || "",
+    })).filter((i) => i.name && (OUT_STATUS.test(i.status) || DOUBT_STATUS.test(i.status)));
+    byTeam.set(String(t.id), list);
+  }
+  return byTeam;
+}
+
+async function roster(path, teamId) {
+  const data = await getJson(`${BASE}/${path}/teams/${teamId}/roster`);
+  // NBA devuelve lista plana; NFL la agrupa en { items: [] }
+  const flat = (data.athletes || []).flatMap((a) => (Array.isArray(a.items) ? a.items : [a]));
+  const names = flat.map((a) => a.displayName || a.fullName).filter(Boolean);
+  if (!names.length) throw new Error(`roster vacío del equipo ${teamId}`);
+  return names;
+}
+
+async function starters(path, teamId) {
+  const data = await getJson(`${BASE}/${path}/teams/${teamId}/depthcharts`);
+  const charts = data.depthchart || data.depthcharts || data.items || [];
+  const found = new Map();
+  for (const chart of charts) {
+    for (const [posKey, p] of Object.entries(chart.positions || {})) {
+      const first = p.athletes?.[0];
+      const a = first?.athlete || first;
+      const name = a?.displayName || a?.fullName;
+      const pos = (p.position?.abbreviation || posKey).toUpperCase();
+      if (name) found.set(norm(name), pos);
+    }
+  }
+  if (!found.size) throw new Error(`depth chart vacío del equipo ${teamId}`);
+  return found;
+}
+
+// Días completos de descanso (0 = back-to-back). null = sin partido previo en la ventana.
+function restDays(history, teamId, gameDate) {
+  const start = Date.parse(gameDate);
+  const prev = history
+    .filter((g) => g.state === "post" && (g.home.id === teamId || g.away.id === teamId))
+    .map((g) => Date.parse(g.date))
+    .filter((t) => t < start)
+    .sort((a, b) => b - a)[0];
+  if (!prev) return null;
+  // Se compara el día calendario en hora del Este (UTC-5)
+  const day = (t) => Math.floor((t - 5 * 3600e3) / 86400e3);
+  return Math.max(0, day(start) - day(prev) - 1);
+}
+
+// Decide si el equipo tiene bajas críticas usando titulares del depth chart.
+function teamCheck(sportKey, injured, starterMap) {
+  const hurt = injured.filter((i) => starterMap.has(norm(i.name)));
+  const out = hurt.filter((i) => OUT_STATUS.test(i.status));
+  const doubt = hurt.filter((i) => DOUBT_STATUS.test(i.status));
+  const reasons = [];
+  if (sportKey === "americanfootball_nfl") {
+    const qb = hurt.find((i) => starterMap.get(norm(i.name)) === "QB");
+    if (qb) reasons.push(`QB titular ${qb.name}: ${qb.status}`);
+    if (out.length >= 3) reasons.push(`${out.length} titulares fuera`);
+  } else {
+    if (out.length >= 2) reasons.push(`${out.length} titulares fuera`);
+    else if (out.length + doubt.length >= 3) reasons.push("3+ titulares fuera o en duda");
+  }
+  return { blocked: reasons.length > 0, reasons };
+}
+
+async function buildSport(sport) {
+  const now = Date.now();
+  const [upcoming, history, injuries] = await Promise.all([
+    scoreboard(sport.path, now - 86400e3, now + sport.aheadDays * 86400e3),
+    scoreboard(sport.path, now - sport.backDays * 86400e3, now),
+    leagueInjuries(sport.path),
+  ]);
+  const pre = upcoming.filter((g) => g.state === "pre" && Date.parse(g.date) > now);
+
+  const cache = new Map();
+  const teamData = (id) => {
+    if (!cache.has(id)) cache.set(id, Promise.all([roster(sport.path, id), starters(sport.path, id)]));
+    return cache.get(id);
+  };
+
+  const items = [];
+  for (const g of pre) {
+    try {
+      const item = {
+        sport: sport.key,
+        event: `${g.away.displayName} @ ${g.home.displayName}`,
+        commenceTime: new Date(g.date).toISOString(),
+        updatedAt: new Date().toISOString(),
+        injuriesBySide: { home: [], away: [] },
+        restBySide: { home: 0, away: 0 },
+        restKnown: true,
+        teamCheck: {},
+        players: {},
+      };
+      for (const side of ["home", "away"]) {
+        const id = g[side].id;
+        const [names, starterMap] = await teamData(id);
+        const injured = injuries.get(String(id)) || [];
+        item.injuriesBySide[side] = injured.map((i) => `${i.name} (${i.pos || "?"}, ${i.status})`);
+        item.teamCheck[side] = teamCheck(sport.key, injured, starterMap);
+        const rest = restDays(history, id, g.date);
+        if (rest === null) item.restKnown = false;
+        item.restBySide[side] = rest ?? 0;
+        for (const n of names) item.players[norm(n)] = { side, status: null };
+        for (const i of injured) item.players[norm(i.name)] = { side, status: i.status };
+      }
+      items.push(item);
+    } catch (e) {
+      console.error(`Omitido ${g.away.displayName} @ ${g.home.displayName}: ${e.message}`);
+    }
+  }
+  console.log(`${sport.key}: ${items.length}/${pre.length} partidos publicados`);
+  return { items, expected: pre.length };
+}
+
+const items = [];
+const errors = [];
+let expected = 0;
+for (const sport of SPORTS) {
+  try {
+    const res = await buildSport(sport);
+    items.push(...res.items);
+    expected += res.expected;
+  } catch (e) {
+    errors.push(`${sport.key}: ${e.message}`);
+    console.error(`FALLO ${sport.key}: ${e.message}`);
+  }
+}
+
+// Si todo falló, salir con error para que el workflow salga en rojo y el feed viejo caduque.
+if (errors.length === SPORTS.length || (expected > 0 && items.length === 0)) process.exit(1);
+
+await mkdir(dirname(OUT), { recursive: true });
+await writeFile(OUT, JSON.stringify({ generatedAt: new Date().toISOString(), source: "ESPN", errors, items }));
+console.log(`Escrito ${OUT} con ${items.length} partidos`);

@@ -1,399 +1,520 @@
 import express from "express";
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: "50kb" }));
 
-const ODDS_API_KEY = process.env.ODDS_API_KEY;
-const TG_TOKEN = process.env.TG_BOT_TOKEN;
-const TG_CHAT_ID = process.env.TG_CHAT_ID;
-const POLL_SECONDS = Number(process.env.POLL_SECONDS || 600);
-const DEFAULT_BANKROLL = Number(process.env.BANKROLL_MXN || 600);
-const NEWS_FEED_URL = process.env.NEWS_FEED_URL || "";
-const INJURY_MAX_AGE_MIN = Number(process.env.INJURY_MAX_AGE_MIN || 90);
-const STRICT_VERIFIED = process.env.STRICT_VERIFIED !== "false";
-const ENABLE_EVENT_PROPS = process.env.ENABLE_EVENT_PROPS === "true";
+const env = process.env;
+const num = (name, def) => {
+  const v = Number(env[name]);
+  return env[name] !== undefined && env[name] !== "" && Number.isFinite(v) ? v : def;
+};
 
-const sentAlerts = new Map();
-const contextCache = new Map();
+const ODDS_API_KEY = env.ODDS_API_KEY;
+const TG_TOKEN = env.TG_BOT_TOKEN;
+const TG_CHAT_ID = env.TG_CHAT_ID;
+const ADMIN_TOKEN = env.ADMIN_TOKEN || "";
+const NEWS_FEED_URL = env.NEWS_FEED_URL || "";
+const ODDS_BASE = env.ODDS_API_BASE || "https://api.the-odds-api.com/v4";
+const TG_BASE = env.TG_API_BASE || "https://api.telegram.org";
 
-const impliedProb = (odds) =>
-  odds > 0 ? 100 / (odds + 100) : Math.abs(odds) / (Math.abs(odds) + 100);
+const POLL_SECONDS = num("POLL_SECONDS", 600);
+const BANKROLL = num("BANKROLL_MXN", 600);
+const UNIT = BANKROLL / 10;
+const DAILY_MAX_UNITS = num("DAILY_MAX_UNITS", 3); // stop-loss diario: nunca arriesgar más de esto por día
+const INJURY_MAX_AGE_MIN = num("INJURY_MAX_AGE_MIN", 90);
+const STRICT_VERIFIED = env.STRICT_VERIFIED !== "false";
+const ENABLE_EVENT_PROPS = env.ENABLE_EVENT_PROPS === "true";
 
-function median(values) {
-  if (!values.length) return 0;
-  const s = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(s.length / 2);
-  return s.length % 2 !== 0 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
-}
+const MAX_ALERTS_PER_CYCLE = num("MAX_ALERTS_PER_CYCLE", 3);
+const MIN_EDGE_BASE = num("MIN_EDGE_BASE", 2); // % de valor esperado sin vig
+const MIN_EDGE_PROP = num("MIN_EDGE_PROP", 4);
+const MIN_BOOKS = num("MIN_BOOKS", 3);
+const MAX_PROB = num("MAX_PROB", 0.8); // descarta favoritos que casi no pagan
+const COOLDOWN_MIN = num("COOLDOWN_MIN", 720);
+const MIN_LEAD_MIN = num("MIN_LEAD_MIN", 10);
 
-const BASE_MARKETS = "h2h,spreads";
+const WINDOW_HOURS = num("WINDOW_HOURS", 6);
+const PROPS_WINDOW_HOURS = num("PROPS_WINDOW_HOURS", 3);
+const ODDS_MIN_INTERVAL_MIN = num("ODDS_MIN_INTERVAL_MIN", 180);
+const DAILY_CREDIT_BUDGET = num("DAILY_CREDIT_BUDGET", 16); // ~500/mes
+const QUOTA_RESERVE = num("QUOTA_RESERVE", 20);
+const TZ = env.TZ_NAME || "America/Mexico_City";
 
-const PROP_MARKETS_BY_SPORT = {
+const SPORTS = ["basketball_nba", "americanfootball_nfl"];
+const BASE_MARKETS = ["h2h", "spreads"];
+const PROP_MARKETS = {
   basketball_nba: ["player_points", "player_rebounds", "player_assists"],
   americanfootball_nfl: ["player_pass_yds", "player_rush_yds", "player_reception_yds"],
 };
+const UNIT_LABEL = {
+  player_points: "pts",
+  player_rebounds: "reb",
+  player_assists: "ast",
+  player_pass_yds: "yds pase",
+  player_rush_yds: "yds tierra",
+  player_reception_yds: "yds recepción",
+};
 
-function parseTimestampMs(val) {
-  if (!val) return 0;
-  const t = Date.parse(val);
-  return Number.isNaN(t) ? 0 : t;
+const state = {
+  day: "",
+  units: 0,
+  credits: 0,
+  sent: new Map(), // clave -> timestamp
+  lastFetch: new Map(), // deporte o evento -> timestamp
+  manual: new Map(), // bloqueos manuales opcionales
+  quotaRemaining: null,
+  pausedUntil: 0,
+  lastScanAt: null,
+  lastAlertAt: null,
+  lastError: null,
+  feed: { items: [], generatedAt: null, error: null },
+  lastCycle: {},
+};
+
+const norm = (s) =>
+  String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+    .replace(/[.'’]/g, "").replace(/\b(jr|sr|ii|iii|iv|v)\b/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+const teamKey = (s) => norm(s).replace(/^la clippers$/, "los angeles clippers");
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+const toDecimal = (a) => (a > 0 ? 1 + a / 100 : 1 + 100 / Math.abs(a));
+const toAmerican = (d) => (d >= 2 ? Math.ceil((d - 1) * 100) : Math.ceil(-100 / (d - 1)));
+const fmtOdds = (a) => (a > 0 ? `+${a}` : `${a}`);
+
+function median(values) {
+  const s = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
-async function fetchContextNotes() {
-  if (!NEWS_FEED_URL) return [];
+function fail(msg) {
+  state.lastError = { at: new Date().toISOString(), msg };
+  console.error(msg);
+}
+
+function rollDay() {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).format(new Date());
+  if (today !== state.day) {
+    state.day = today;
+    state.units = 0;
+    state.credits = 0;
+  }
+}
+
+/* ---------- Feed de contexto ---------- */
+
+async function loadFeed() {
+  if (!NEWS_FEED_URL) {
+    state.feed = { items: [], generatedAt: null, error: "Falta NEWS_FEED_URL" };
+    return state.feed;
+  }
   try {
-    const r = await fetch(NEWS_FEED_URL);
-    if (!r.ok) return [];
+    const r = await fetch(NEWS_FEED_URL, { signal: AbortSignal.timeout(20000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const data = await r.json();
-    return Array.isArray(data?.items) ? data.items : [];
+    if (!Array.isArray(data?.items)) throw new Error("JSON sin 'items'");
+    state.feed = { items: data.items, generatedAt: data.generatedAt || null, error: null };
   } catch (e) {
-    console.error("Context feed error:", e.message);
-    return [];
+    state.feed = { items: [], generatedAt: null, error: e.message };
+    fail(`Feed de contexto: ${e.message}`);
   }
+  return state.feed;
 }
 
-function normalizeEventKey(s) {
-  return String(s || "").trim().toLowerCase();
-}
+const ageMinutes = (item) => {
+  const t = Date.parse(item?.updatedAt);
+  return Number.isNaN(t) ? null : Math.round((Date.now() - t) / 60000);
+};
+const isFresh = (item) => {
+  const age = ageMinutes(item);
+  return age !== null && age >= -5 && age <= INJURY_MAX_AGE_MIN;
+};
 
-function resolveContext(game, feedItems) {
-  const matchLabel = `${game.away_team} @ ${game.home_team}`;
-  const key = normalizeEventKey(matchLabel);
-  const cached = contextCache.get(key);
-
-  const feedMatch = feedItems.find((it) => {
-    const ev = normalizeEventKey(it.event || it.eventKey);
-    return (
-      ev === key ||
-      (ev.includes(normalizeEventKey(game.home_team)) &&
-        ev.includes(normalizeEventKey(game.away_team)))
-    );
+function findContext(game, items) {
+  const home = teamKey(game.home_team);
+  const away = teamKey(game.away_team);
+  const start = Date.parse(game.commence_time);
+  return items.find((it) => {
+    const [a, h] = String(it.event || "").split(" @ ");
+    if (teamKey(a) !== away || teamKey(h) !== home) return false;
+    const t = Date.parse(it.commenceTime);
+    return Number.isNaN(t) || Math.abs(t - start) < 12 * 3600e3;
   });
-
-  const maxAgeMs = INJURY_MAX_AGE_MIN * 60 * 1000;
-  const now = Date.now();
-
-  let source = null;
-  let updatedAtMs = 0;
-
-  if (cached?.updatedAt) {
-    source = cached;
-    updatedAtMs = cached.updatedAt;
-  }
-  if (feedMatch) {
-    const feedTs = parseTimestampMs(feedMatch.updatedAt) || (feedMatch.verified ? now : 0);
-    if (feedTs >= updatedAtMs) {
-      source = feedMatch;
-      updatedAtMs = feedTs;
-    }
-  }
-
-  const ageMin = updatedAtMs ? Math.round((now - updatedAtMs) / 60000) : null;
-  const isFresh = Boolean(source && updatedAtMs > 0 && now - updatedAtMs <= maxAgeMs);
-
-  return {
-    matchLabel,
-    isFresh,
-    ageMin,
-    injuriesBySide: {
-      home: Array.isArray(source?.injuriesBySide?.home) ? source.injuriesBySide.home : [],
-      away: Array.isArray(source?.injuriesBySide?.away) ? source.injuriesBySide.away : [],
-    },
-    restBySide: {
-      home: Number(source?.restBySide?.home ?? 0),
-      away: Number(source?.restBySide?.away ?? 0),
-    },
-  };
 }
 
-function evaluatePickContext({ game, ctx, outcome }) {
-  const homeLower = normalizeEventKey(game.home_team);
-  const awayLower = normalizeEventKey(game.away_team);
-  const ref = normalizeEventKey(outcome.description || outcome.name);
+/* ---------- Evaluación ---------- */
 
-  let side = null;
-  if (ref.includes(homeLower) || outcome.name === game.home_team) side = "home";
-  else if (ref.includes(awayLower) || outcome.name === game.away_team) side = "away";
-
+function evaluatePick(game, ctx, c) {
   const reasons = [];
-  let score = 0;
-  let hasCriticalOut = false;
+  let blocked = null;
+  let side = null;
+  const manual = state.manual.get(norm(`${game.away_team} @ ${game.home_team}`)) || [];
 
-  if (side === "home") {
-    score += 10;
-    reasons.push("Localía confirmada");
-  } else if (side === "away") {
-    reasons.push("Visitante");
-  }
-
-  const sideInjuries = side ? ctx.injuriesBySide[side] : [];
-  const oppSide = side === "home" ? "away" : side === "away" ? "home" : null;
-  const oppInjuries = oppSide ? ctx.injuriesBySide[oppSide] : [];
-
-  if (sideInjuries.length >= 2) {
-    hasCriticalOut = true;
-    score -= 25;
-    reasons.push(`Bajas críticas propias: ${sideInjuries.slice(0, 3).join(", ")}`);
-  } else if (sideInjuries.length === 1) {
-    score -= 8;
-    reasons.push(`Baja propia: ${sideInjuries[0]}`);
-  } else if (ctx.isFresh) {
-    reasons.push("Sin bajas clave propias");
-  }
-
-  if (oppInjuries.length >= 1) {
-    score += 8;
-    reasons.push(`Baja rival: ${oppInjuries.slice(0, 2).join(", ")}`);
-  }
-
-  if (side) {
-    const rest = ctx.restBySide[side] || 0;
-    if (rest >= 1) {
-      score += 10;
-      reasons.push(`Descanso (+${rest}d)`);
-    } else if (rest <= -1) {
-      score -= 12;
-      reasons.push(`Desgaste (${rest}d)`);
+  if (c.isProp) {
+    const player = ctx?.players?.[norm(c.description)];
+    if (!player) blocked = "jugador no localizado en el roster";
+    else {
+      side = player.side;
+      if (player.status) blocked = `jugador con reporte: ${player.status}`;
     }
-  }
-
-  if (ctx.isFresh) {
-    reasons.push(`Parte actualizado hace ${ctx.ageMin}m`);
+    if (manual.includes(norm(c.description))) blocked = "bloqueo manual";
   } else {
-    reasons.push("Parte NO verificado/caducado");
+    side = c.name === game.home_team ? "home" : c.name === game.away_team ? "away" : null;
+    if (!side) blocked = "equipo no identificado";
+    if (manual.includes(norm(c.name))) blocked = "bloqueo manual";
   }
 
-  const verified = ctx.isFresh && !hasCriticalOut && score >= 8;
-  return { side, verified, hasCriticalOut, score, reasons };
-}
-
-function calcStake({ bankroll, edgePct, pickCtx }) {
-  const unitSize = Number(bankroll) / 10; // $600 -> $60
-  let units = 0;
-
-  if (pickCtx.hasCriticalOut) {
-    units = 0;
-  } else if (edgePct >= 16 && pickCtx.verified) {
-    units = 2.0;
-  } else if (edgePct >= 11 && pickCtx.verified) {
-    units = 1.5;
-  } else if (edgePct >= 8 && pickCtx.verified) {
-    units = 1.0;
+  let score = 0;
+  if (side && ctx) {
+    const opp = side === "home" ? "away" : "home";
+    const own = ctx.teamCheck?.[side];
+    const rival = ctx.teamCheck?.[opp];
+    if (!own || !rival) blocked ||= "feed sin revisión de titulares";
+    if (own?.blocked) blocked ||= `bajas críticas propias: ${own.reasons.join(", ")}`;
+    if (side === "home") {
+      score += 10;
+      reasons.push("Local");
+    } else reasons.push("Visitante");
+    if (rival?.blocked) {
+      score += c.isProp ? 0 : 8;
+      reasons.push(`Rival mermado: ${rival.reasons.join(", ")}`);
+    }
+    if (ctx.restKnown) {
+      const diff = ctx.restBySide[side] - ctx.restBySide[opp];
+      score += Math.max(-12, Math.min(10, diff * 5));
+      reasons.push(`Descanso ${ctx.restBySide[side]}d vs ${ctx.restBySide[opp]}d`);
+    }
+    const list = ctx.injuriesBySide?.[side] || [];
+    reasons.push(list.length ? `Reporte propio: ${list.slice(0, 3).join(", ")}${list.length > 3 ? "…" : ""}` : "Sin bajas propias reportadas");
+    reasons.push(`Parte hace ${ageMinutes(ctx)}m`);
   }
 
-  return {
-    unitSize,
-    units,
-    amountMxn: Number((units * unitSize).toFixed(2)),
-  };
-}
-
-function formatPickLabel(marketKey, outcome) {
-  if (marketKey === "h2h") return `Derecha Ganador: ${outcome.name}`;
-  if (marketKey === "spreads") {
-    const pt = outcome.point > 0 ? `+${outcome.point}` : outcome.point;
-    return `Derecha Spread: ${outcome.name} ${pt}`;
-  }
-  const player = outcome.description ? `${outcome.description} ` : "";
-  const unitMap = {
-    player_points: "pts",
-    player_rebounds: "reb",
-    player_assists: "ast",
-    player_pass_yds: "yds pase",
-    player_rush_yds: "yds tierra",
-    player_reception_yds: "yds recepción",
-  };
-  const unit = unitMap[marketKey] || marketKey;
-  return `Derecha Prop: ${player}${outcome.name} ${outcome.point} ${unit}`;
-}
-
-async function sendTelegram(text) {
-  if (!TG_TOKEN || !TG_CHAT_ID) return { ok: false, error: "Missing TG credentials" };
-  const r = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: TG_CHAT_ID, text, parse_mode: "HTML" }),
-  });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok || !data.ok) {
-    console.error("Telegram error:", JSON.stringify(data));
-    return { ok: false, data };
-  }
-  return { ok: true, data };
-}
-
-app.get("/health", (_req, res) =>
-  res.json({
-    ok: true,
-    mode: "STRAIGHTS_ONLY",
-    bankroll: DEFAULT_BANKROLL,
-    unitSize: DEFAULT_BANKROLL / 10,
-    strictVerified: STRICT_VERIFIED,
-    enableEventProps: ENABLE_EVENT_PROPS,
-    injuryMaxAgeMin: INJURY_MAX_AGE_MIN,
-  })
-);
-
-app.post("/api/context", (req, res) => {
-  const {
-    eventKey,
-    injuriesBySide = { home: [], away: [] },
-    restBySide = { home: 0, away: 0 },
-  } = req.body;
-  if (!eventKey) return res.status(400).json({ error: "Falta eventKey" });
-  const key = normalizeEventKey(eventKey);
-  contextCache.set(key, {
-    injuriesBySide: {
-      home: Array.isArray(injuriesBySide?.home) ? injuriesBySide.home : [],
-      away: Array.isArray(injuriesBySide?.away) ? injuriesBySide.away : [],
-    },
-    restBySide: {
-      home: Number(restBySide?.home ?? 0),
-      away: Number(restBySide?.away ?? 0),
-    },
-    updatedAt: Date.now(),
-  });
-  res.json({ ok: true, eventKey, expiresInMin: INJURY_MAX_AGE_MIN });
-});
-
-app.get("/verify-status", async (_req, res) => {
-  if (!ODDS_API_KEY) return res.status(400).json({ ok: false, error: "Falta ODDS_API_KEY" });
-  const feedItems = await fetchContextNotes();
-  const report = [];
-
-  for (const sportKey of ["basketball_nba", "americanfootball_nfl"]) {
-    const url =
-      `https://api.the-odds-api.com/v4/sports/${sportKey}/odds` +
-      `?apiKey=${ODDS_API_KEY}&regions=us&markets=h2h&oddsFormat=american`;
-    const r = await fetch(url);
-    const games = r.ok ? await r.json() : [];
-    for (const g of (games || []).slice(0, 8)) {
-      const ctx = resolveContext(g, feedItems);
-      report.push({
-        sportKey,
-        id: g.id,
-        match: ctx.matchLabel,
-        commenceTime: g.commence_time,
-        verifiedFresh: ctx.isFresh,
-        ageMin: ctx.ageMin,
-        injuriesBySide: ctx.injuriesBySide,
-      });
+  if (!ctx || !isFresh(ctx)) {
+    if (STRICT_VERIFIED) blocked ||= "sin reporte fresco";
+    else {
+      reasons.push("Parte NO verificado");
+      if (!ctx && blocked && !blocked.startsWith("bloqueo")) blocked = null;
     }
   }
-  res.json({ ok: true, strictVerified: STRICT_VERIFIED, enableEventProps: ENABLE_EVENT_PROPS, report });
-});
+  return { blocked, score, reasons };
+}
 
-function collectGroupedMarkets(bookmakers = []) {
-  const grouped = new Map();
+// Probabilidad de consenso SIN VIG: se quita la comisión de cada casa y se toma la mediana.
+function buildCandidates(bookmakers = []) {
+  const groups = new Map();
   for (const bm of bookmakers) {
     for (const m of bm.markets || []) {
+      const pairs = new Map();
       for (const o of m.outcomes || []) {
-        const key = `${m.key}|${o.name}|${o.description || ""}|${o.point ?? ""}`;
-        if (!grouped.has(key)) grouped.set(key, { marketKey: m.key, outcome: o, entries: [] });
-        grouped.get(key).entries.push({ price: o.price, book: bm.title });
+        const line =
+          m.key === "h2h" ? "" : m.key === "spreads" ? Math.abs(o.point) : `${o.description}|${o.point}`;
+        if (!pairs.has(line)) pairs.set(line, []);
+        pairs.get(line).push(o);
+      }
+      for (const pair of pairs.values()) {
+        if (pair.length !== 2 || pair.some((o) => !o.price)) continue;
+        const implied = pair.map((o) => 1 / toDecimal(o.price));
+        const total = implied[0] + implied[1];
+        pair.forEach((o, i) => {
+          const key = `${m.key}|${o.name}|${o.description || ""}|${o.point ?? ""}`;
+          if (!groups.has(key)) {
+            groups.set(key, {
+              marketKey: m.key,
+              isProp: m.key.startsWith("player_"),
+              name: o.name,
+              description: o.description || "",
+              point: o.point,
+              fair: [],
+              prices: [],
+            });
+          }
+          const g = groups.get(key);
+          g.fair.push(implied[i] / total);
+          g.prices.push({ price: o.price, book: bm.title });
+        });
       }
     }
   }
-  return grouped;
+  return [...groups.values()]
+    .filter((g) => g.prices.length >= MIN_BOOKS)
+    .map((g) => {
+      const best = g.prices.reduce((a, b) => (toDecimal(b.price) > toDecimal(a.price) ? b : a));
+      const pMed = median(g.fair);
+      const edgePct = (pMed * toDecimal(best.price) - 1) * 100;
+      return { ...g, best, pMed, edgePct, books: g.prices.length };
+    });
 }
 
-async function evaluateAndAlertGrouped({ game, ctx, grouped, now }) {
-  for (const [key, item] of grouped.entries()) {
-    if (item.entries.length < 3) continue;
-    const sorted = [...item.entries].sort((a, b) => a.price - b.price);
-    const min = sorted[0];
-    const max = sorted[sorted.length - 1];
-    const medOdds = median(sorted.map((x) => x.price));
+function selectCandidates(game, ctx, bookmakers, stats) {
+  const out = [];
+  for (const c of buildCandidates(bookmakers)) {
+    const minEdge = c.isProp ? MIN_EDGE_PROP : MIN_EDGE_BASE;
+    if (c.edgePct < minEdge || c.pMed > MAX_PROB) continue;
+    const check = evaluatePick(game, ctx, c);
+    if (check.blocked) {
+      stats.blocked[check.blocked] = (stats.blocked[check.blocked] || 0) + 1;
+      continue;
+    }
+    out.push({ ...c, game, ctx, minEdge, score: check.score, reasons: check.reasons });
+  }
+  return out;
+}
 
-    const pMax = impliedProb(max.price);
-    const pMed = impliedProb(medOdds);
-    const edgePct = pMax > 0 ? ((pMed - pMax) / pMax) * 100 : 0;
-    if (edgePct < 8) continue;
+const unitsFor = (edge) => (edge >= 7 ? 1.5 : edge >= 4 ? 1 : 0.5);
 
-    const pickCtx = evaluatePickContext({ game, ctx, outcome: item.outcome });
-    if (STRICT_VERIFIED && !pickCtx.verified) continue;
+function pickLabel(c) {
+  if (c.marketKey === "h2h") return `Derecha Ganador: ${c.name}`;
+  if (c.marketKey === "spreads") return `Derecha Spread: ${c.name} ${fmtOdds(c.point)}`;
+  return `Derecha Prop: ${c.description} ${c.name} ${c.point} ${UNIT_LABEL[c.marketKey] || c.marketKey}`;
+}
 
-    const stake = calcStake({ bankroll: DEFAULT_BANKROLL, edgePct, pickCtx });
-    if (stake.units <= 0) continue;
+/* ---------- Telegram ---------- */
 
-    const alertKey = `straight|${game.id}|${key}|${max.price}`;
-    if (now - (sentAlerts.get(alertKey) || 0) < 45 * 60 * 1000) continue;
-    sentAlerts.set(alertKey, now);
-
-    await sendTelegram(
-      `<b>CazaMomios DERECHA VERIFICADA</b>\n` +
-        `<b>${ctx.matchLabel}</b>\n` +
-        `<b>${formatPickLabel(item.marketKey, item.outcome)}</b>\n` +
-        `Mejor: <b>${max.price}</b> (${max.book}) | Mediana: <b>${medOdds}</b> | Mín: <b>${min.price}</b>\n` +
-        `Edge: <b>${edgePct.toFixed(1)}%</b> | Score: <b>${pickCtx.score}</b>\n` +
-        `Revisión: ${pickCtx.reasons.join(" · ")}\n` +
-        `Stake: <b>${stake.units}u ($${stake.amountMxn} MXN)</b>`
-    );
+async function sendTelegram(text) {
+  if (!TG_TOKEN || !TG_CHAT_ID) return { ok: false, error: "Faltan TG_BOT_TOKEN / TG_CHAT_ID" };
+  try {
+    const r = await fetch(`${TG_BASE}/bot${TG_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: TG_CHAT_ID, text, parse_mode: "HTML" }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.ok) {
+      fail(`Telegram ${r.status}: ${data.description || "sin detalle"}`);
+      return { ok: false, error: data.description || r.status };
+    }
+    return { ok: true };
+  } catch (e) {
+    fail(`Telegram: ${e.message}`);
+    return { ok: false, error: e.message };
   }
 }
 
-async function fetchEventProps(sportKey, eventId) {
-  const markets = (PROP_MARKETS_BY_SPORT[sportKey] || []).join(",");
-  if (!markets) return null;
-  const url =
-    `https://api.the-odds-api.com/v4/sports/${sportKey}/events/${eventId}/odds` +
-    `?apiKey=${ODDS_API_KEY}&regions=us&markets=${markets}&oddsFormat=american`;
-  const r = await fetch(url);
-  if (!r.ok) {
-    console.error(`Event props error (${sportKey}/${eventId}): ${r.status}`);
+async function sendAlerts(candidates) {
+  const now = Date.now();
+  candidates.sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct || b.score - a.score);
+  const usedGames = new Set();
+  let count = 0;
+
+  for (const c of candidates) {
+    if (count >= MAX_ALERTS_PER_CYCLE) break;
+    if (usedGames.has(c.game.id)) continue; // una sola derecha por partido (evita picks correlacionados)
+    if (Date.parse(c.game.commence_time) - Date.now() < MIN_LEAD_MIN * 60000) continue;
+
+    const gameKey = `game|${c.game.id}`;
+    if (now - (state.sent.get(gameKey) || 0) < COOLDOWN_MIN * 60000) continue;
+
+    const units = Math.min(unitsFor(c.edgePct), DAILY_MAX_UNITS - state.units);
+    if (units < 0.5) {
+      console.log(`Tope diario alcanzado (${state.units}/${DAILY_MAX_UNITS}u): no se envían más`);
+      break;
+    }
+
+    const minAccept = toAmerican((1 + c.minEdge / 100) / c.pMed);
+    const when = new Intl.DateTimeFormat("es-MX", {
+      timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit",
+    }).format(new Date(c.game.commence_time));
+
+    const res = await sendTelegram(
+      `<b>CazaMomios ${c.ctx && isFresh(c.ctx) ? "DERECHA VERIFICADA" : "DERECHA SIN VERIFICAR"}</b>\n` +
+        `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b> (${esc(when)})\n` +
+        `<b>${esc(pickLabel(c))}</b>\n` +
+        `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
+        `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b> | Score: ${c.score}\n` +
+        `Tómala solo si tu casa paga <b>${fmtOdds(minAccept)}</b> o mejor, con la misma línea\n` +
+        `Revisión: ${esc(c.reasons.join(" · "))}\n` +
+        `Stake: <b>${units}u ($${(units * UNIT).toFixed(0)} MXN)</b> | Hoy: ${state.units + units}/${DAILY_MAX_UNITS}u`
+    );
+    if (!res.ok) continue;
+    state.sent.set(gameKey, now);
+    state.units += units;
+    state.lastAlertAt = new Date().toISOString();
+    usedGames.add(c.game.id);
+    count++;
+  }
+  return count;
+}
+
+/* ---------- The Odds API (cuidando cuota) ---------- */
+
+async function oddsFetch(path, markets, label) {
+  const cost = markets.length;
+  if (Date.now() < state.pausedUntil) return null;
+  if (state.credits + cost > DAILY_CREDIT_BUDGET) {
+    console.log(`Cuota: presupuesto diario agotado (${state.credits}/${DAILY_CREDIT_BUDGET}), se omite ${label}`);
     return null;
   }
-  return r.json();
+  if (state.quotaRemaining !== null && state.quotaRemaining - cost < QUOTA_RESERVE) {
+    console.log(`Cuota: quedan ${state.quotaRemaining} créditos (reserva ${QUOTA_RESERVE}), se omite ${label}`);
+    state.pausedUntil = Date.now() + 12 * 3600e3;
+    state.quotaRemaining = null;
+    return null;
+  }
+  const url =
+    `${ODDS_BASE}${path}?apiKey=${ODDS_API_KEY}&regions=us&markets=${markets.join(",")}&oddsFormat=american`;
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    const remaining = r.headers.get("x-requests-remaining");
+    if (remaining !== null) state.quotaRemaining = Number(remaining);
+    if (r.ok) {
+      const last = r.headers.get("x-requests-last");
+      state.credits += last === null ? cost : Number(last);
+      console.log(`Odds API ${label}: OK | hoy ${state.credits}/${DAILY_CREDIT_BUDGET} | quedan ${remaining ?? "?"}`);
+      return await r.json();
+    }
+    const body = (await r.text()).slice(0, 200);
+    if (r.status === 429) {
+      state.pausedUntil = Date.now() + 15 * 60000;
+      fail(`Odds API 429 (demasiadas peticiones) en ${label}: pausa 15 min`);
+    } else if (r.status === 401) {
+      state.pausedUntil = Date.now() + 6 * 3600e3;
+      fail(`Odds API 401 en ${label} (key inválida o sin créditos): pausa 6 h. ${body}`);
+    } else if (r.status === 422) {
+      fail(`Odds API 422 (parámetros/mercado) en ${label}: ${body}`);
+    } else {
+      fail(`Odds API ${r.status} en ${label}: ${body}`);
+    }
+  } catch (e) {
+    fail(`Odds API ${label}: ${e.message}`);
+  }
+  return null;
 }
 
+const due = (key, minutes) => Date.now() - (state.lastFetch.get(key) || 0) >= minutes * 60000;
+
+let scanning = false;
 async function scanLoop() {
-  if (!ODDS_API_KEY) return;
-  const feedItems = await fetchContextNotes();
-  const now = Date.now();
-  const minLeadMs = 10 * 60 * 1000;
+  if (scanning) return;
+  scanning = true;
+  try {
+    rollDay();
+    state.lastScanAt = new Date().toISOString();
+    if (!ODDS_API_KEY) return fail("Falta ODDS_API_KEY");
+    const { items } = await loadFeed();
+    const now = Date.now();
+    const stats = { eligible: {}, blocked: {}, candidates: 0, sent: 0 };
 
-  for (const sportKey of ["basketball_nba", "americanfootball_nfl"]) {
-    try {
-      const url =
-        `https://api.the-odds-api.com/v4/sports/${sportKey}/odds` +
-        `?apiKey=${ODDS_API_KEY}&regions=us&markets=${BASE_MARKETS}&oddsFormat=american`;
-      const r = await fetch(url);
-      if (!r.ok) {
-        console.error(`Odds API error (${sportKey}): ${r.status}`);
-        continue;
-      }
-      const games = await r.json();
-      console.log(`Scan ${sportKey}: ${Array.isArray(games) ? games.length : 0} juegos`);
+    for (const [key, t] of state.sent) if (now - t > 48 * 3600e3) state.sent.delete(key);
 
-      for (const g of games || []) {
-        const startMs = parseTimestampMs(g.commence_time);
-        if (startMs && startMs - now < minLeadMs) continue;
+    if (state.units >= DAILY_MAX_UNITS) {
+      console.log(`Tope diario ${DAILY_MAX_UNITS}u alcanzado: no se gasta cuota`);
+      state.lastCycle = stats;
+      return;
+    }
 
-        const ctx = resolveContext(g, feedItems);
-        if (STRICT_VERIFIED && !ctx.isFresh) continue;
+    const candidates = [];
+    for (const sport of SPORTS) {
+      // Sin partidos verificables en la ventana = cero llamadas de pago
+      const eligible = items.filter((it) => {
+        if (it.sport && it.sport !== sport) return false;
+        const lead = Date.parse(it.commenceTime) - now;
+        return lead > MIN_LEAD_MIN * 60000 && lead <= WINDOW_HOURS * 3600e3 && (!STRICT_VERIFIED || isFresh(it));
+      });
+      stats.eligible[sport] = eligible.length;
+      if (STRICT_VERIFIED && !eligible.length) continue;
+      if (!due(sport, ODDS_MIN_INTERVAL_MIN)) continue;
 
-        const baseGrouped = collectGroupedMarkets(g.bookmakers);
-        await evaluateAndAlertGrouped({ game: g, ctx, grouped: baseGrouped, now });
+      const games = await oddsFetch(`/sports/${sport}/odds`, BASE_MARKETS, sport);
+      if (!Array.isArray(games)) continue;
+      state.lastFetch.set(sport, now);
 
-        if (ENABLE_EVENT_PROPS && g.id) {
-          const evData = await fetchEventProps(sportKey, g.id);
-          if (evData?.bookmakers) {
-            const propGrouped = collectGroupedMarkets(evData.bookmakers);
-            await evaluateAndAlertGrouped({ game: g, ctx, grouped: propGrouped, now });
+      const open = games
+        .filter((g) => {
+          const lead = Date.parse(g.commence_time) - now;
+          return lead > MIN_LEAD_MIN * 60000 && lead <= WINDOW_HOURS * 3600e3;
+        })
+        .sort((a, b) => Date.parse(a.commence_time) - Date.parse(b.commence_time));
+
+      for (const g of open) {
+        const ctx = findContext(g, items);
+        if (STRICT_VERIFIED && (!ctx || !isFresh(ctx))) continue;
+        candidates.push(...selectCandidates(g, ctx, g.bookmakers, stats));
+
+        const lead = Date.parse(g.commence_time) - now;
+        if (ENABLE_EVENT_PROPS && lead <= PROPS_WINDOW_HOURS * 3600e3 && due(g.id, ODDS_MIN_INTERVAL_MIN)) {
+          const data = await oddsFetch(`/sports/${sport}/events/${g.id}/odds`, PROP_MARKETS[sport], `props ${g.away_team} @ ${g.home_team}`);
+          if (data?.bookmakers) {
+            state.lastFetch.set(g.id, now);
+            candidates.push(...selectCandidates(g, ctx, data.bookmakers, stats));
           }
         }
       }
-    } catch (e) {
-      console.error("Scan error:", e.message);
     }
+
+    stats.candidates = candidates.length;
+    stats.sent = await sendAlerts(candidates);
+    state.lastCycle = stats;
+    console.log(`Ciclo: ${JSON.stringify(stats)}`);
+  } catch (e) {
+    fail(`Scan: ${e.stack || e.message}`);
+  } finally {
+    scanning = false;
   }
 }
 
-const port = process.env.PORT || 3001;
+/* ---------- Endpoints ---------- */
+
+const requireAdmin = (req, res, next) => {
+  const token = req.get("x-admin-token") || req.query.token;
+  if (!ADMIN_TOKEN || token !== ADMIN_TOKEN) return res.status(401).json({ ok: false, error: "Falta ADMIN_TOKEN válido" });
+  next();
+};
+
+app.get("/health", (_req, res) => {
+  rollDay();
+  res.json({
+    ok: true,
+    mode: "STRAIGHTS_ONLY",
+    bankroll: BANKROLL,
+    unitSize: UNIT,
+    strictVerified: STRICT_VERIFIED,
+    enableEventProps: ENABLE_EVENT_PROPS,
+    injuryMaxAgeMin: INJURY_MAX_AGE_MIN,
+    today: { day: state.day, unitsSent: state.units, maxUnits: DAILY_MAX_UNITS },
+    quota: { usedToday: state.credits, dailyBudget: DAILY_CREDIT_BUDGET, remaining: state.quotaRemaining, pausedUntil: state.pausedUntil > Date.now() ? new Date(state.pausedUntil).toISOString() : null },
+    lastScanAt: state.lastScanAt,
+    lastCycle: state.lastCycle,
+    lastAlertAt: state.lastAlertAt,
+    lastError: state.lastError,
+  });
+});
+
+app.get("/verify-status", async (_req, res) => {
+  const feed = await loadFeed(); // no gasta créditos de The Odds API
+  const report = feed.items
+    .filter((it) => Date.parse(it.commenceTime) > Date.now())
+    .sort((a, b) => Date.parse(a.commenceTime) - Date.parse(b.commenceTime))
+    .map((it) => ({
+      sport: it.sport,
+      match: it.event,
+      commenceTime: it.commenceTime,
+      verifiedFresh: isFresh(it),
+      ageMin: ageMinutes(it),
+      inAlertWindow: Date.parse(it.commenceTime) - Date.now() <= WINDOW_HOURS * 3600e3,
+      teamCheck: it.teamCheck,
+      restBySide: it.restBySide,
+      injuriesBySide: it.injuriesBySide,
+    }));
+  res.json({ ok: !feed.error, feedError: feed.error, generatedAt: feed.generatedAt, strictVerified: STRICT_VERIFIED, games: report.length, report });
+});
+
+app.get("/test-tg", requireAdmin, async (_req, res) => {
+  const r = await sendTelegram("CazaMomios: prueba de conexión correcta.");
+  res.status(r.ok ? 200 : 502).json(r);
+});
+
+// Opcional: solo BLOQUEA picks (no puede marcar nada como verificado). Dura hasta el próximo reinicio.
+app.post("/api/context", requireAdmin, (req, res) => {
+  const { eventKey, block } = req.body || {};
+  if (!eventKey || !Array.isArray(block)) return res.status(400).json({ error: "Envía eventKey y block: [jugadores o equipos]" });
+  state.manual.set(norm(eventKey), block.map(norm));
+  res.json({ ok: true, eventKey, block });
+});
+
+const port = env.PORT || 3001;
 app.listen(port, () => {
-  console.log(
-    `Proxy activo en :${port} | Bank: $${DEFAULT_BANKROLL} | STRICT_VERIFIED=${STRICT_VERIFIED} | PROPS=${ENABLE_EVENT_PROPS}`
-  );
+  console.log(`Proxy activo en :${port} | Bank: $${BANKROLL} | STRICT_VERIFIED=${STRICT_VERIFIED} | PROPS=${ENABLE_EVENT_PROPS}`);
   scanLoop();
   setInterval(scanLoop, POLL_SECONDS * 1000);
 });
