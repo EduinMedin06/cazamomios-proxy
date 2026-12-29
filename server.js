@@ -45,6 +45,11 @@ const MIN_EDGE_PROP = num("MIN_EDGE_PROP", 4);
 const MIN_BOOKS = num("MIN_BOOKS", 3);
 const MAX_PROB = num("MAX_PROB", 0.8); // descarta favoritos que casi no pagan
 const MIN_PROB = num("MIN_PROB", 0.65); // solo picks de alta probabilidad de consenso
+// Si nada pasa los filtros, a partir de esta hora se manda 1 "mejor disponible" al día
+const FALLBACK_ENABLED = env.FALLBACK_PICK !== "false";
+const FALLBACK_HOUR = num("FALLBACK_HOUR", 15);
+const FALLBACK_MIN_PROB = num("FALLBACK_MIN_PROB", 0.55);
+const FALLBACK_UNITS = 0.5;
 const COOLDOWN_MIN = num("COOLDOWN_MIN", 720);
 const MIN_LEAD_MIN = num("MIN_LEAD_MIN", 10);
 
@@ -78,6 +83,7 @@ const state = {
   plPausedUntil: 0,
   provider: null,
   lastOddsCycle: null,
+  fallbackDay: "",
   sent: new Map(), // clave -> timestamp
   lastFetch: new Map(), // deporte o evento -> timestamp
   manual: new Map(), // bloqueos manuales opcionales
@@ -306,13 +312,21 @@ function buildCandidates(bookmakers = []) {
     });
 }
 
-function selectCandidates(game, ctx, bookmakers, stats) {
+function selectCandidates(game, ctx, bookmakers, stats, pool) {
   const out = [];
   const priced = buildCandidates(bookmakers);
   stats.priced += priced.length;
   for (const c of priced) {
     const minEdge = c.isProp ? MIN_EDGE_PROP : MIN_EDGE_BASE;
-    if (c.edgePct < minEdge || c.pMed > MAX_PROB || c.pMed < MIN_PROB) continue;
+    const passes = c.edgePct >= minEdge && c.pMed <= MAX_PROB && c.pMed >= MIN_PROB;
+    // Para el "mejor disponible" se respetan los mismos bloqueos por lesiones y parte fresco
+    if (!passes) {
+      if (c.pMed >= FALLBACK_MIN_PROB && c.pMed <= MAX_PROB) {
+        const alt = evaluatePick(game, ctx, c);
+        if (!alt.blocked) pool.push({ ...c, game, ctx, minEdge, score: alt.score, reasons: alt.reasons });
+      }
+      continue;
+    }
     const check = evaluatePick(game, ctx, c);
     if (check.blocked) {
       stats.blocked[check.blocked] = (stats.blocked[check.blocked] || 0) + 1;
@@ -436,6 +450,38 @@ async function sendAlerts(candidates) {
     count++;
   }
   return count;
+}
+
+async function sendFallback(pool) {
+  const hour = Number(new Intl.DateTimeFormat("en-US", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(new Date()));
+  if (!FALLBACK_ENABLED || hour < FALLBACK_HOUR || state.units > 0 || state.fallbackDay === state.day) return 0;
+  const c = pool
+    .filter((x) => Date.parse(x.game.commence_time) - Date.now() >= MIN_LEAD_MIN * 60000)
+    .sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct || b.score - a.score)[0];
+  if (!c) return 0;
+  const units = Math.min(FALLBACK_UNITS, DAILY_MAX_UNITS);
+  const level = c.pMed >= 0.65 ? "ALTA" : "MEDIA";
+  const when = new Intl.DateTimeFormat("es-MX", { timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit" })
+    .format(new Date(c.game.commence_time));
+  const res = await sendTelegram(
+    `<b>CazaMomios MEJOR DISPONIBLE · Probabilidad ${level}</b>\n` +
+      `⚠️ <b>NO pasó tus filtros</b>. Apostarlo es opcional\n` +
+      `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b> (${esc(when)})\n` +
+      `<b>${esc(pickLabel(c))}</b>\n` +
+      `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
+      `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
+      (c.edgePct <= 0 ? `Sin ventaja: el momio paga lo justo o menos\n` : "") +
+      standingsText(c) +
+      matchupText(c) +
+      `Revisión: ${esc(c.reasons.join(" · "))}\n` +
+      `Stake máximo: <b>${units}u ($${(units * UNIT).toFixed(0)} MXN)</b>`
+  );
+  if (!res.ok) return 0;
+  state.fallbackDay = state.day;
+  state.units += units;
+  state.sent.set(`game|${c.game.id}`, Date.now());
+  state.lastAlertAt = new Date().toISOString();
+  return 1;
 }
 
 /* ---------- The Odds API (cuidando cuota) ---------- */
@@ -609,6 +655,7 @@ async function scanLoop() {
     }
 
     const candidates = [];
+    const pool = [];
     for (const sport of SPORTS) {
       // Sin partidos verificables en la ventana = cero llamadas de pago
       const eligible = items.filter((it) => {
@@ -631,19 +678,21 @@ async function scanLoop() {
       for (const g of open) {
         const ctx = findContext(g, items);
         if (STRICT_VERIFIED && (!ctx || !isFresh(ctx))) continue;
-        candidates.push(...selectCandidates(g, ctx, g.bookmakers, stats));
+        candidates.push(...selectCandidates(g, ctx, g.bookmakers, stats, pool));
 
         stats.games++;
         const lead = Date.parse(g.commence_time) - now;
         if (ENABLE_EVENT_PROPS && lead <= PROPS_WINDOW_HOURS * 3600e3) {
           const books = await getProps(sport, g);
-          if (books) candidates.push(...selectCandidates(g, ctx, books, stats));
+          if (books) candidates.push(...selectCandidates(g, ctx, books, stats, pool));
         }
       }
     }
 
     stats.candidates = candidates.length;
     stats.sent = await sendAlerts(candidates);
+    if (!stats.sent) stats.fallbackSent = await sendFallback(pool);
+    stats.pool = pool.length;
     state.lastCycle = stats;
     if (stats.games) state.lastOddsCycle = { at: new Date().toISOString(), ...stats };
     console.log(`Ciclo: ${JSON.stringify(stats)}`);
