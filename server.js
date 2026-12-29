@@ -20,6 +20,17 @@ const NEWS_FEED_URL = env.NEWS_FEED_URL || "";
 const ODDS_BASE = env.ODDS_API_BASE || "https://api.the-odds-api.com/v4";
 const TG_BASE = env.TG_API_BASE || "https://api.telegram.org";
 
+const PROPLINE_API_KEY = env.PROPLINE_API_KEY || "";
+const PROPLINE_BASE = env.PROPLINE_API_BASE || "https://api.prop-line.com/v1";
+const PROPLINE_SPORT = { basketball_nba: "basketball_nba", americanfootball_nfl: "football_nfl" };
+const PROPLINE_INTERVAL_MIN = num("PROPLINE_INTERVAL_MIN", 20);
+const PROPLINE_DAILY_BUDGET = num("PROPLINE_DAILY_BUDGET", 800); // el plan gratis anuncia 1000/día
+// Solo casas de apuestas: las apps DFS y los exchanges distorsionan el consenso
+const BOOKS = new Set(
+  (env.BOOKMAKERS || "draftkings,fanduel,betmgm,caesars,williamhill_us,betrivers,bovada,betonlineag,pinnacle,fanatics,espnbet,hardrockbet,bet365,lowvig,mybookieag")
+    .split(",").map((b) => b.trim().toLowerCase())
+);
+
 const POLL_SECONDS = num("POLL_SECONDS", 600);
 const BANKROLL = num("BANKROLL_MXN", 600);
 const UNIT = BANKROLL / 10;
@@ -63,6 +74,10 @@ const state = {
   day: "",
   units: 0,
   credits: 0,
+  propline: 0,
+  plPausedUntil: 0,
+  provider: null,
+  lastOddsCycle: null,
   sent: new Map(), // clave -> timestamp
   lastFetch: new Map(), // deporte o evento -> timestamp
   manual: new Map(), // bloqueos manuales opcionales
@@ -102,6 +117,7 @@ function rollDay() {
     state.day = today;
     state.units = 0;
     state.credits = 0;
+    state.propline = 0;
   }
 }
 
@@ -292,7 +308,9 @@ function buildCandidates(bookmakers = []) {
 
 function selectCandidates(game, ctx, bookmakers, stats) {
   const out = [];
-  for (const c of buildCandidates(bookmakers)) {
+  const priced = buildCandidates(bookmakers);
+  stats.priced += priced.length;
+  for (const c of priced) {
     const minEdge = c.isProp ? MIN_EDGE_PROP : MIN_EDGE_BASE;
     if (c.edgePct < minEdge || c.pMed > MAX_PROB || c.pMed < MIN_PROB) continue;
     const check = evaluatePick(game, ctx, c);
@@ -465,6 +483,109 @@ async function oddsFetch(path, markets, label) {
   return null;
 }
 
+/* ---------- PropLine (principal) ---------- */
+
+async function plFetch(path, markets, label) {
+  if (Date.now() < state.plPausedUntil) return null;
+  if (state.propline >= PROPLINE_DAILY_BUDGET) {
+    console.log(`PropLine: presupuesto diario agotado, se omite ${label}`);
+    return null;
+  }
+  try {
+    state.propline++;
+    const r = await fetch(`${PROPLINE_BASE}${path}?apiKey=${PROPLINE_API_KEY}&markets=${markets.join(",")}`, {
+      signal: AbortSignal.timeout(30000),
+    });
+    if (r.ok) return await r.json();
+    const body = (await r.text()).slice(0, 200);
+    if (r.status === 429) state.plPausedUntil = Date.now() + 15 * 60000;
+    if (r.status === 401 || r.status === 403) state.plPausedUntil = Date.now() + 60 * 60000;
+    fail(`PropLine ${r.status} en ${label}: ${body}`);
+  } catch (e) {
+    fail(`PropLine ${label}: ${e.message}`);
+  }
+  return null;
+}
+
+// "DET Pistons" y "Detroit Pistons" comparten apodo (única forma estable entre proveedores)
+const nickname = (s) => teamKey(s).split(" ").pop();
+
+// Pasa las respuestas de PropLine a los nombres del feed y deja solo casas reales
+function cleanBooks(bookmakers, rename) {
+  return (bookmakers || [])
+    .filter((b) => BOOKS.has(String(b.key).toLowerCase()))
+    .map((b) => ({
+      title: b.title || b.key,
+      markets: (b.markets || []).map((m) => ({
+        key: m.key,
+        outcomes: (m.outcomes || []).map((o) => ({
+          ...o,
+          price: Number(o.price),
+          point: o.point === undefined || o.point === null ? o.point : Number(o.point),
+          name: rename[nickname(o.name)] || o.name,
+          description: o.description ? o.description.replace(/\s*\([^)]*\)\s*$/, "") : o.description,
+        })),
+      })),
+    }));
+}
+
+function fromPropLine(event, items) {
+  const start = Date.parse(event.commence_time);
+  const item = items.find((it) => {
+    const [a, h] = String(it.event || "").split(" @ ");
+    return nickname(a) === nickname(event.away_team) && nickname(h) === nickname(event.home_team) &&
+      Math.abs(Date.parse(it.commenceTime) - start) < 12 * 3600e3;
+  });
+  const [away, home] = item ? item.event.split(" @ ") : [event.away_team, event.home_team];
+  const rename = { [nickname(home)]: home, [nickname(away)]: away };
+  return {
+    id: `pl-${event.id}`,
+    providerId: event.id,
+    provider: "propline",
+    home_team: home,
+    away_team: away,
+    commence_time: event.commence_time,
+    bookmakers: cleanBooks(event.bookmakers, rename),
+    rename,
+  };
+}
+
+// PropLine primero; The Odds API queda de respaldo si falla
+async function getGames(sport, items) {
+  if (PROPLINE_API_KEY && due(sport, PROPLINE_INTERVAL_MIN)) {
+    const data = await plFetch(`/sports/${PROPLINE_SPORT[sport]}/odds`, BASE_MARKETS, sport);
+    if (Array.isArray(data)) {
+      state.provider = "propline";
+      state.lastFetch.set(sport, Date.now());
+      return data.map((e) => fromPropLine(e, items));
+    }
+  } else if (PROPLINE_API_KEY && Date.now() >= state.plPausedUntil) {
+    return null; // todavía no toca consultar
+  }
+  if (!ODDS_API_KEY || !due(sport, ODDS_MIN_INTERVAL_MIN)) return null;
+  const data = await oddsFetch(`/sports/${sport}/odds`, BASE_MARKETS, sport);
+  if (!Array.isArray(data)) return null;
+  state.provider = "the-odds-api";
+  state.lastFetch.set(sport, Date.now());
+  return data;
+}
+
+async function getProps(sport, game) {
+  const label = `props ${game.away_team} @ ${game.home_team}`;
+  if (game.provider === "propline") {
+    if (!due(game.id, PROPLINE_INTERVAL_MIN)) return null;
+    const data = await plFetch(`/sports/${PROPLINE_SPORT[sport]}/events/${game.providerId}/odds`, PROP_MARKETS[sport], label);
+    if (!data) return null;
+    state.lastFetch.set(game.id, Date.now());
+    return cleanBooks(data.bookmakers, game.rename);
+  }
+  if (!due(game.id, ODDS_MIN_INTERVAL_MIN)) return null;
+  const data = await oddsFetch(`/sports/${sport}/events/${game.id}/odds`, PROP_MARKETS[sport], label);
+  if (!data) return null;
+  state.lastFetch.set(game.id, Date.now());
+  return data.bookmakers;
+}
+
 const due = (key, minutes) => Date.now() - (state.lastFetch.get(key) || 0) >= minutes * 60000;
 
 let scanning = false;
@@ -474,10 +595,10 @@ async function scanLoop() {
   try {
     rollDay();
     state.lastScanAt = new Date().toISOString();
-    if (!ODDS_API_KEY) return fail("Falta ODDS_API_KEY");
+    if (!ODDS_API_KEY && !PROPLINE_API_KEY) return fail("Falta PROPLINE_API_KEY u ODDS_API_KEY");
     const { items } = await loadFeed();
     const now = Date.now();
-    const stats = { eligible: {}, blocked: {}, candidates: 0, sent: 0 };
+    const stats = { eligible: {}, games: 0, priced: 0, blocked: {}, candidates: 0, sent: 0 };
 
     for (const [key, t] of state.sent) if (now - t > 48 * 3600e3) state.sent.delete(key);
 
@@ -497,11 +618,8 @@ async function scanLoop() {
       });
       stats.eligible[sport] = eligible.length;
       if (STRICT_VERIFIED && !eligible.length) continue;
-      if (!due(sport, ODDS_MIN_INTERVAL_MIN)) continue;
-
-      const games = await oddsFetch(`/sports/${sport}/odds`, BASE_MARKETS, sport);
-      if (!Array.isArray(games)) continue;
-      state.lastFetch.set(sport, now);
+      const games = await getGames(sport, items);
+      if (!games) continue;
 
       const open = games
         .filter((g) => {
@@ -515,13 +633,11 @@ async function scanLoop() {
         if (STRICT_VERIFIED && (!ctx || !isFresh(ctx))) continue;
         candidates.push(...selectCandidates(g, ctx, g.bookmakers, stats));
 
+        stats.games++;
         const lead = Date.parse(g.commence_time) - now;
-        if (ENABLE_EVENT_PROPS && lead <= PROPS_WINDOW_HOURS * 3600e3 && due(g.id, ODDS_MIN_INTERVAL_MIN)) {
-          const data = await oddsFetch(`/sports/${sport}/events/${g.id}/odds`, PROP_MARKETS[sport], `props ${g.away_team} @ ${g.home_team}`);
-          if (data?.bookmakers) {
-            state.lastFetch.set(g.id, now);
-            candidates.push(...selectCandidates(g, ctx, data.bookmakers, stats));
-          }
+        if (ENABLE_EVENT_PROPS && lead <= PROPS_WINDOW_HOURS * 3600e3) {
+          const books = await getProps(sport, g);
+          if (books) candidates.push(...selectCandidates(g, ctx, books, stats));
         }
       }
     }
@@ -529,6 +645,7 @@ async function scanLoop() {
     stats.candidates = candidates.length;
     stats.sent = await sendAlerts(candidates);
     state.lastCycle = stats;
+    if (stats.games) state.lastOddsCycle = { at: new Date().toISOString(), ...stats };
     console.log(`Ciclo: ${JSON.stringify(stats)}`);
   } catch (e) {
     fail(`Scan: ${e.stack || e.message}`);
@@ -560,6 +677,9 @@ app.get("/health", (_req, res) => {
     lastScanAt: state.lastScanAt,
     feed: { source: state.feed.source || null, generatedAt: state.feed.generatedAt, games: state.feed.items.length, error: state.feed.error },
     lastCycle: state.lastCycle,
+    lastOddsCycle: state.lastOddsCycle,
+    propline: { configured: Boolean(PROPLINE_API_KEY), requestsToday: state.propline, dailyBudget: PROPLINE_DAILY_BUDGET },
+    provider: state.provider,
     lastAlertAt: state.lastAlertAt,
     lastError: state.lastError,
   });
