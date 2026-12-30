@@ -326,11 +326,14 @@ function supported(ctx, c, game) {
     const rate = e.games.filter((g) => (g[0] > 0 && g[1] > 0) === (c.name === "Yes")).length / e.games.length;
     return rate >= 0.55 && (c.name === "Yes" ? Math.min(e.home, e.away) >= 1 : Math.min(e.home, e.away) < 1.2);
   }
-  let total = e.home + e.away;
-  if (field === "cards" && ctx.referee?.matches >= 5) {
-    // El árbitro pesa igual que los equipos, y su promedio también debe apuntar al mismo lado
-    if ((ctx.referee.cards > c.point) !== (c.name === "Over")) return false;
-    total = (total + ctx.referee.cards) / 2;
+  const total = e.home + e.away;
+  if (field === "cards") {
+    // Las tarjetas varían mucho (unas 2 arriba o abajo de lo esperado) y el historial solo casi no las predice:
+    // se exige árbitro conocido, y que él y los equipos estén al menos 1 tarjeta lejos de la línea, del mismo lado
+    if (!(ctx.referee?.matches >= 5)) return false;
+    const away = (v) => (c.name === "Over" ? v - c.point : c.point - v);
+    const hit = e.games.filter((g) => (g[0] + g[1] > c.point) === (c.name === "Over")).length / e.games.length;
+    return away(total) >= 1 - 1e-9 && away(ctx.referee.cards) >= 1 - 1e-9 && hit >= 0.7;
   }
   const rate = e.games.filter((g) => (g[0] + g[1] > c.point) === (c.name === "Over")).length / e.games.length;
   return rate >= 0.55 && (total > c.point) === (c.name === "Over");
