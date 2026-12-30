@@ -1051,6 +1051,8 @@ function playerShots(books, ctx, lineup) {
   const best = new Map();
   for (const g of groups.values()) {
     if (lineup && !lineup.starters.has(norm(g.player))) continue; // con alineación, solo titulares
+    const isHurt = (p) => [norm(p.name), norm(p.full)].includes(norm(g.player));
+    if (!lineup && ["home", "away"].some((s) => ctx.absences?.[s]?.some((p) => p.out && isHurt(p)))) continue;
     const games = ctx.shots?.[norm(g.player)] || [];
     const hits = games.filter((v) => v[g.kind] >= g.n).length;
     const implied = median(g.prices.map((p) => 1 / toDecimal(p.price)));
@@ -1101,9 +1103,45 @@ function lineupText(game, lineup) {
   }).join("");
 }
 
+// Habituales que no juegan: con alineación, los que no abren; antes, los lesionados o suspendidos. null = no se sabe
+function absentCount(ctx, lineup, side) {
+  if (lineup) return lineup.missing[side]?.length ?? null;
+  return ctx.absences?.[side] ? ctx.absences[side].filter((p) => p.out && p.regular).length : null;
+}
+
 // Con 3 o más habituales fuera no se recomienda ese equipo
-const weakened = (game, lineup, c) =>
-  ["home", "away"].some((side) => c.name.startsWith(side === "home" ? game.home_team : game.away_team) && (lineup.missing[side] || []).length >= 3);
+const weakened = (game, ctx, lineup, c) =>
+  ["home", "away"].some((side) => c.name.startsWith(side === "home" ? game.home_team : game.away_team) && absentCount(ctx, lineup, side) >= 3);
+
+function absencesText(game, ctx) {
+  const lines = ["away", "home"].map((side) => {
+    const team = side === "home" ? game.home_team : game.away_team;
+    const list = ctx.absences?.[side];
+    if (!list) return `<b>${esc(team)}</b>: sin fuente de lesiones para este equipo`;
+    if (!list.length) return `<b>${esc(team)}</b>: sin bajas importantes`;
+    const show = (p) => `${p.name}${p.regular ? " ⭐" : ""}${p.reason ? ` (${p.reason})` : ""}`;
+    const out = list.filter((p) => p.out).slice(0, 7), doubt = list.filter((p) => !p.out).slice(0, 4);
+    return `<b>${esc(team)}</b>` +
+      (out.length ? `\n  ❌ Fuera: ${esc(out.map(show).join("; "))}` : "") + (doubt.length ? `\n  ❓ Duda: ${esc(doubt.map(show).join("; "))}` : "");
+  });
+  const any = ctx.absences?.home?.some((p) => p.regular) || ctx.absences?.away?.some((p) => p.regular);
+  return `<b>🏥 Bajas</b>${any ? " (⭐ = titular habitual)" : ""}\n${lines.join("\n")}\n\n`;
+}
+
+// Un equipo mermado contra uno más completo: se muestra qué paga el rival. La probabilidad sale de los momios,
+// que ya incluyen las bajas conocidas; no se le suma nada inventado.
+function edgeText(game, ctx, lineup, all) {
+  const n = { home: absentCount(ctx, lineup, "home"), away: absentCount(ctx, lineup, "away") };
+  if (n.home === null || n.away === null || Math.abs(n.home - n.away) < 2) return "";
+  const strong = n.home < n.away ? "home" : "away";
+  const name = { home: game.home_team, away: game.away_team };
+  const weak = strong === "home" ? "away" : "home";
+  const find = (key, label) => all.find((c) => c.marketKey === key && c.name === label);
+  const options = [find("h2h", name[strong]), find("double_chance", `${name[strong]} o empate`)].filter(Boolean)
+    .map((c) => `${c.marketKey === "h2h" ? "gana" : "gana o empata"} ${(c.pMed * 100).toFixed(0)}% (mínimo ${fmtOdds(toAmerican(1 / c.pMed))})`);
+  return `⚖️ <b>${esc(name[strong])} llega más completo</b>: ${n[strong]} habituales fuera contra ${n[weak]} de ${esc(name[weak])}` +
+    `${options.length ? `. Según las casas: ${options.join(", ")}` : ""}\n\n`;
+}
 
 async function sendFicha(game, ctx, books, passed, lineup) {
   const key = `${lineup ? "final" : "ficha"}|${game.id}`;
@@ -1119,7 +1157,7 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   if (rows.length + (shots.length ? 1 : 0) < 2) return 0; // aún hay pocos momios: se intenta en el siguiente ciclo
   if (!shots.length) missing.push("Tiros por jugador");
 
-  const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1) && !(lineup && weakened(game, lineup, c))).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
+  const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1) && !weakened(game, ctx, lineup, c)).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
   // El monto solo se da en la definitiva, ya con la alineación confirmada
   const canStake = Boolean(lineup) && star && DAILY_MAX_UNITS - state.units >= 0.5;
   const when = new Intl.DateTimeFormat("es-MX", { timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(game.commence_time));
@@ -1127,6 +1165,8 @@ async function sendFicha(game, ctx, books, passed, lineup) {
     `<b>⚽ FICHA ${lineup ? "DEFINITIVA ✅" : "PREVIA"} · ${LEAGUE_NAME[ctx.sport]}</b>\n<b>${esc(game.away_team)} @ ${esc(game.home_team)}</b> (${esc(when)})\n\n` +
     (lineup ? `<b>📋 Alineación confirmada</b>\n${lineupText(game, lineup)}\n`
       : `⏳ Todavía no sale la alineación (normalmente 1 hora antes). <b>No metas nada aún</b>: te mando la definitiva\n\n`) +
+    absencesText(game, ctx) +
+    edgeText(game, ctx, lineup, all) +
     (star
       ? `⭐ <b>Pasó tus filtros:</b> ${esc(pickLabel(star))}\n${(star.pMed * 100).toFixed(1)}% · ${minText(toAmerican((1 + star.minEdge / 100) / star.pMed))}` +
         (canStake ? `Stake: <b>0.5u ($${(0.5 * UNIT).toFixed(0)} MXN)</b> | Hoy: ${state.units + 0.5}/${DAILY_MAX_UNITS}u\n` : lineup ? `Tope diario alcanzado: hoy ya no la metas\n` : `Falta confirmar con la alineación\n`)

@@ -283,6 +283,50 @@ async function headToHead(path, id) {
     .filter((e) => e.home && e.away && Number.isFinite(e.hg) && Number.isFinite(e.ag));
 }
 
+// Lesionados, suspendidos y dudas de los equipos de la Premier: datos públicos del Fantasy oficial de la liga
+const FPL_URL = process.env.FPL_URL || "https://fantasy.premierleague.com/api/bootstrap-static/";
+const FPL_ALIAS = { "man city": "manchester city", "man utd": "manchester united", "nottm forest": "nottingham forest", spurs: "tottenham hotspur" };
+let fpl = null;
+async function loadFpl() {
+  try {
+    const data = await getJson(FPL_URL, 2);
+    if (!data.teams?.length || !data.elements?.length) throw new Error("formato distinto");
+    fpl = data.teams.map((t) => ({ name: FPL_ALIAS[norm(t.name)] || norm(t.name), players: data.elements.filter((e) => e.team === t.id) }));
+  } catch (e) {
+    fpl = null;
+    console.error(`Lesiones Premier no disponibles: ${e.message}`);
+  }
+}
+
+// ¿El jugador del Fantasy es el mismo que el de ESPN? (se compara solo dentro del mismo equipo)
+function samePlayer(espnName, p) {
+  const e = norm(espnName);
+  const full = norm(`${p.first_name} ${p.second_name}`);
+  if ([full, norm(p.known_name), norm(p.web_name)].includes(e)) return true;
+  const et = e.split(" "), ft = full.split(" ");
+  const web = norm(String(p.web_name).replace(/^[\p{L}]\.\s*/u, "")).split(" ");
+  return et.length > 1 && web.join("").length > 2 && web.every((w) => et.includes(w)) && ft.some((w) => w[0] === et[0][0]);
+}
+
+function absencesOf(teamName, regulars) {
+  const n = ` ${norm(teamName)} `;
+  const team = fpl?.find((t) => n.includes(` ${t.name} `));
+  if (!team) return null;
+  return team.players
+    .filter((p) => ["i", "s", "d", "n"].includes(p.status))
+    .map((p) => {
+      const reg = (regulars || []).find((r) => samePlayer(r.name, p));
+      const chance = p.chance_of_playing_next_round;
+      return {
+        name: reg?.name || p.known_name || p.web_name, full: `${p.first_name} ${p.second_name}`,
+        out: p.status !== "d" || (chance !== null && chance <= 25), reason: p.news || "", suspended: p.status === "s",
+        starts: p.starts || 0, regular: Boolean(reg),
+      };
+    })
+    .filter((p) => p.regular || p.starts >= 5)
+    .sort((a, b) => b.out - a.out || b.regular - a.regular || b.starts - a.starts);
+}
+
 // Historial y calendario. Si algo falla el partido se publica sin ese dato, nunca con uno inventado.
 async function enrichSoccer(sport, g, item, schedules) {
   const start = Date.parse(g.date);
@@ -343,6 +387,7 @@ async function buildSoccer(sport) {
       next: {},
       h2h: [],
       regulars: {},
+      absences: {},
       espnId: String(g.id),
       teamCheck: {},
       standings: {},
@@ -359,9 +404,16 @@ async function buildSoccer(sport) {
       item.teamCheck[side] = { blocked: false, reasons: [], out: [] };
     }
     if (Date.parse(g.date) - now < 48 * 3600e3) await enrichSoccer(sport, g, item, schedules);
+    for (const side of ["home", "away"]) {
+      const list = absencesOf(g[side].displayName, item.regulars[side]);
+      if (!list) continue;
+      item.absences[side] = list;
+      item.injuriesBySide[side] = list.map((p) => `${p.name} (${p.out ? "fuera" : "duda"}: ${p.reason})`);
+    }
+    item.injuriesKnown = Boolean(injuries || (item.absences.home && item.absences.away));
     return item;
   });
-  console.log(`${sport.key}: ${items.length} partidos, tabla ${table.size} equipos, lesiones ${injuries ? "sí" : "no disponibles"}`);
+  console.log(`${sport.key}: ${items.length} partidos, tabla ${table.size} equipos, lesiones en ${items.filter((i) => i.injuriesKnown).length}`);
   return { items, expected: pre.length };
 }
 
@@ -430,6 +482,7 @@ async function buildSport(sport) {
 }
 
 await loadPreviousStats();
+await loadFpl();
 const items = [];
 const errors = [];
 let expected = 0;
