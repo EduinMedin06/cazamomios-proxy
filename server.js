@@ -1068,13 +1068,14 @@ function playerShots(books, ctx, lineup) {
     const games = ctx.shots?.[norm(g.player)] || [];
     const hits = games.filter((v) => v[g.kind] >= g.n).length;
     const implied = median(g.prices.map((p) => 1 / toDecimal(p.price)));
-    if (games.length < 3 || hits / games.length < 0.6 || implied < 0.45 || implied > 0.82) continue;
+    // Solo los que cumplieron siempre, con al menos 4 partidos jugados, y que las casas también ven probables
+    if (games.length < 4 || hits < games.length || implied < 0.55 || implied > 0.93) continue;
     const top = g.prices.reduce((a, b) => (toDecimal(b.price) > toDecimal(a.price) ? b : a));
     const row = { ...g, hits, total: games.length, implied, top, rate: hits / games.length };
     const prev = best.get(norm(g.player));
-    if (!prev || row.rate > prev.rate || (row.rate === prev.rate && row.kind > prev.kind)) best.set(norm(g.player), row);
+    if (!prev || row.implied > prev.implied) best.set(norm(g.player), row);
   }
-  return [...best.values()].sort((a, b) => b.rate - a.rate || b.total - a.total || b.implied - a.implied).slice(0, 5);
+  return [...best.values()].sort((a, b) => b.total - a.total || b.implied - a.implied).slice(0, 3);
 }
 
 // Alineación oficial en ESPN. null = todavía no sale (nunca se supone)
