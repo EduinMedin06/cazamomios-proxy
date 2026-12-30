@@ -305,7 +305,8 @@ function samePlayer(espnName, p) {
   if ([full, norm(p.known_name), norm(p.web_name)].includes(e)) return true;
   const et = e.split(" "), ft = full.split(" ");
   const web = norm(String(p.web_name).replace(/^[\p{L}]\.\s*/u, "")).split(" ");
-  return et.length > 1 && web.join("").length > 2 && web.every((w) => et.includes(w)) && ft.some((w) => w[0] === et[0][0]);
+  // Misma inicial de nombre y mismo apellido: "Conor Bradley" no es "Bradley Barcola"
+  return et.length > 1 && web.join("").length > 2 && ft[0][0] === et[0][0] && web.every((w) => et.includes(w)) && et.slice(1).some((w) => ft.slice(1).includes(w));
 }
 
 function absencesOf(teamName, regulars) {
