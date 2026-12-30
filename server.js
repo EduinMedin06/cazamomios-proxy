@@ -213,6 +213,19 @@ function findContext(game, items) {
 
 /* ---------- Evaluación ---------- */
 
+// Spread de consenso: mientras más grande, más probable que sienten a los titulares
+const BLOWOUT_SPREAD = num("BLOWOUT_SPREAD", 9.5);
+const BLOWOUT_WARN = num("BLOWOUT_WARN", 6.5);
+function gameSpread(game) {
+  const lines = (game.bookmakers || []).flatMap((b) =>
+    (b.markets || [])
+      .filter((m) => m.key === "spreads")
+      .flatMap((m) => (m.outcomes || []).filter((o) => o.name === game.home_team && Number.isFinite(o.point)))
+      .map((o) => Math.abs(o.point))
+  );
+  return lines.length ? median(lines) : null;
+}
+
 function evaluatePick(game, ctx, c) {
   const reasons = [];
   let blocked = null;
@@ -227,6 +240,13 @@ function evaluatePick(game, ctx, c) {
       if (player.status) blocked = `jugador con reporte: ${player.status}`;
     }
     if (manual.includes(norm(c.description))) blocked = "bloqueo manual";
+    if (c.name === "Over") {
+      const spread = gameSpread(game);
+      if (spread === null) reasons.push("⚠️ Sin spread: riesgo de paliza desconocido");
+      else if (spread >= BLOWOUT_SPREAD) blocked ||= `riesgo de paliza (spread ${spread})`;
+      else if (spread >= BLOWOUT_WARN) reasons.push(`⚠️ Spread ${spread}: podrían sentar titulares`);
+      else reasons.push(`Partido parejo (spread ${spread})`);
+    }
   } else {
     side = c.name === game.home_team ? "home" : c.name === game.away_team ? "away" : null;
     if (!side) blocked = "equipo no identificado";
