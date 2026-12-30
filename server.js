@@ -33,7 +33,7 @@ const BOOKS = new Set(
 
 const POLL_SECONDS = num("POLL_SECONDS", 600);
 const BANKROLL = num("BANKROLL_MXN", 600);
-const UNIT = BANKROLL / 10;
+const UNIT = num("UNIT_MXN", 100);
 const DAILY_MAX_UNITS = num("DAILY_MAX_UNITS", 3); // stop-loss diario: nunca arriesgar más de esto por día
 const INJURY_MAX_AGE_MIN = num("INJURY_MAX_AGE_MIN", 90);
 const STRICT_VERIFIED = env.STRICT_VERIFIED !== "false";
