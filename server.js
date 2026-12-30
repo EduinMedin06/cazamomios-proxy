@@ -53,6 +53,7 @@ const LECTOR_COST = { search_events: 0.003, get_event_odds: 0.01 };
 const ESPN_WEB_BASE = env.ESPN_WEB_BASE || "https://site.web.api.espn.com/apis/common/v3/sports";
 const ESPN_SITE_BASE = env.ESPN_SITE_BASE || "https://site.api.espn.com/apis/site/v2/sports";
 const LINEUP_MIN = num("LINEUP_MIN", 90); // desde cuántos minutos antes se busca la alineación
+const DETAILS = env.DETAILED_ALERTS === "true"; // por defecto: solo los picks, sin explicación
 const SOCCER_PREVIEW = env.SOCCER_PREVIEW === "true"; // por defecto solo se manda la ficha con alineación confirmada
 const SOCCER_INTERVAL_MIN = num("SOCCER_INTERVAL_MIN", 9);
 const POLL_SECONDS = num("POLL_SECONDS", 600);
@@ -503,6 +504,7 @@ function selectCandidates(game, ctx, bookmakers, stats, pool, stylePool) {
 const unitsFor = (edge) => (edge >= 7 ? 1.5 : edge >= 4 ? 1 : 0.5);
 
 function standingsText(c) {
+  if (!DETAILS) return "";
   const ctx = c.ctx;
   if (!ctx?.standings) return "";
   const line = (side, team) => {
@@ -571,6 +573,7 @@ function soccerText(c) {
 }
 
 function matchupText(c) {
+  if (!DETAILS) return "";
   if (isSoccer(c.ctx?.sport)) return soccerText(c);
   const ctx = c.ctx;
   if (!ctx?.standings) return "";
@@ -990,13 +993,13 @@ async function sendAlerts(candidates) {
         `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b> (${esc(when)})\n` +
         `<b>${esc(pickLabel(c))}</b>\n` +
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
-        `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b> | Score: ${c.score}\n` +
+        (DETAILS ? `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b> | Score: ${c.score}\n` : "") +
         minText(minAccept) +
         (await calienteText(c, (1 + c.minEdge / 100) / c.pMed)) +
         (await formText(c)) +
         standingsText(c) +
         matchupText(c) +
-        `Revisión: ${esc(c.reasons.join(" · "))}\n` +
+        (DETAILS ? `Revisión: ${esc(c.reasons.join(" · "))}\n` : "") +
         `Stake: <b>${units}u ($${(units * UNIT).toFixed(0)} MXN)</b> | Hoy: ${state.units + units}/${DAILY_MAX_UNITS}u`
     );
     if (!res.ok) continue;
@@ -1148,10 +1151,11 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   const key = `${lineup ? "final" : "ficha"}|${game.id}`;
   if (state.sent.has(key)) return 0;
   const all = buildCandidates(books, true);
-  const rows = [], missing = [];
+  const rows = [], briefRows = [], missing = [];
   for (const [market, title] of FICHA) {
     const c = fichaPick(all, market, ctx, game);
     if (!c) { missing.push(title.replace(/^\S+ /, "")); continue; }
+    briefRows.push(`${title}: <b>${esc(fichaName(c))}</b> (mín. ${fmtOdds(toAmerican(1 / c.pMed))})`);
     rows.push(`${title}: <b>${esc(fichaName(c))}</b> · ${(c.pMed * 100).toFixed(0)}% · mínimo ${fmtOdds(toAmerican(1 / c.pMed))}${c.hist ? ` · recientes ${c.hist.hits}/${c.hist.total}` : ""}`);
   }
   const shots = playerShots(books, ctx, lineup);
@@ -1162,6 +1166,14 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   // El monto solo se da en la definitiva, ya con la alineación confirmada
   const canStake = Boolean(lineup) && star && DAILY_MAX_UNITS - state.units >= 0.5;
   const when = new Intl.DateTimeFormat("es-MX", { timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(game.commence_time));
+  // Versión corta: picks y estrella
+  const brief =
+    `<b>⚽ ${LEAGUE_NAME[ctx.sport]}${lineup ? " · alineación ✅" : " · PREVIA, no metas nada aún"}</b>\n<b>${esc(game.away_team)} @ ${esc(game.home_team)}</b> (${esc(when)})\n\n` +
+    (star
+      ? `⭐ <b>${esc(pickLabel(star))}</b>\nMínimo ${fmtOdds(toAmerican((1 + star.minEdge / 100) / star.pMed))}${canStake ? ` · <b>$${(0.5 * UNIT).toFixed(0)}</b>` : lineup ? " · tope diario alcanzado, no la metas" : ""}\n\n`
+      : `Sin ⭐ en este partido\n\n`) +
+    `${briefRows.join("\n")}\n` +
+    (shots.length ? `\n👤 <b>Tiros por jugador</b>\n${shots.map((s) => `${esc(s.player)}: <b>${s.n}+ ${s.kind ? "al arco" : "tiros"}</b>`).join("\n")}\n` : "");
   const head =
     `<b>⚽ FICHA ${lineup ? "DEFINITIVA ✅" : "PREVIA"} · ${LEAGUE_NAME[ctx.sport]}</b>\n<b>${esc(game.away_team)} @ ${esc(game.home_team)}</b> (${esc(when)})\n\n` +
     (lineup ? `<b>📋 Alineación confirmada</b>\n${lineupText(game, lineup)}\n`
@@ -1179,7 +1191,7 @@ async function sendFicha(game, ctx, books, passed, lineup) {
     (missing.length ? `\nSin opción clara o sin momios: ${esc(missing.join(", "))}\n` : "") +
     `\n⚠️ No las metas todas: son del mismo partido y pueden perder juntas\n`;
   const context = `\n<b>Cómo llegan</b>\n${soccerText({ game, ctx })}`;
-  const res = await sendTelegram(head.length + context.length < 3900 ? head + context : head);
+  const res = await sendTelegram(!DETAILS ? brief : head.length + context.length < 3900 ? head + context : head);
   if (!res.ok) return 0;
   state.sent.set(key, Date.now());
   if (canStake) state.units += 0.5;
@@ -1205,14 +1217,14 @@ async function sendFallback(pool) {
       `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b> (${esc(when)})\n` +
       `<b>${esc(pickLabel(c))}</b>\n` +
       `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
-      `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
+      (DETAILS ? `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` : "") +
       (c.edgePct <= 0 ? `Sin ventaja: el momio paga lo justo o menos\n` : "") +
       minText(toAmerican(1 / c.pMed)) +
       (await calienteText(c, 1 / c.pMed)) +
       (await formText(c)) +
       standingsText(c) +
       matchupText(c) +
-      `Revisión: ${esc(c.reasons.join(" · "))}\n` +
+      (DETAILS ? `Revisión: ${esc(c.reasons.join(" · "))}\n` : "") +
       `Stake máximo: <b>${units}u ($${(units * UNIT).toFixed(0)} MXN)</b>`
   );
   if (!res.ok) return 0;
@@ -1273,6 +1285,7 @@ async function lastFive(c) {
 }
 
 async function formText(c, form) {
+  if (!DETAILS) return "";
   if (!c.isProp) return "";
   const f = form === undefined ? await lastFive(c) : form;
   if (!f) return "Últimos juegos: sin datos\n";
@@ -1299,13 +1312,13 @@ async function sendStyle(stylePool) {
         `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b>\n` +
         `<b>${esc(pickLabel(c))}</b>\n` +
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
-        `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
+        (DETAILS ? `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` : "") +
         `⚠️ Puede perder: se parece a tus aciertos, no garantiza nada\n` +
         minText(toAmerican(1 / c.pMed)) +
         (await calienteText(c, 1 / c.pMed)) +
         (await formText(c, form)) +
         matchupText(c) +
-        `Revisión: ${esc(c.reasons.join(" · "))}\n` +
+        (DETAILS ? `Revisión: ${esc(c.reasons.join(" · "))}\n` : "") +
         `Stake: <b>${STYLE_UNITS}u ($${(STYLE_UNITS * UNIT).toFixed(0)} MXN)</b>`
     );
     if (!res.ok) continue;
