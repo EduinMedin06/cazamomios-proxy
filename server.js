@@ -486,7 +486,7 @@ async function sendTelegram(text) {
 
 /* ---------- Momio de Caliente (OddsPapi) ---------- */
 
-const caliente = { fixtures: new Map(), odds: new Map(), spreads: null, lastOkAt: null, error: null };
+const caliente = { fixtures: new Map(), odds: new Map(), byFixture: false, spreads: null, lastOkAt: null, error: null };
 
 async function papi(path, params, retry = true) {
   if (state.oddspapi >= ODDSPAPI_DAILY_BUDGET) throw new Error("se acabaron las consultas de hoy");
@@ -502,7 +502,9 @@ async function papi(path, params, retry = true) {
     await new Promise((ok) => setTimeout(ok, wait + 300));
     return papi(path, params, false);
   }
-  throw new Error(`OddsPapi ${r.status} en ${path}: ${body?.error?.code || "sin detalle"}`);
+  const err = new Error(`OddsPapi ${r.status} en ${path}: ${[body?.error?.code, body?.error?.message].filter(Boolean).join(" - ").slice(0, 200) || "sin detalle"}`);
+  err.status = r.status;
+  throw err;
 }
 
 async function cached(map, key, minutes, load) {
@@ -520,12 +522,31 @@ const calienteFixtures = (sport) =>
     const list = await papi("fixtures", { tournamentId, from: isoDay(Date.now()), to: isoDay(Date.now() + 2 * 86400e3) });
     return Array.isArray(list) ? list : [];
   });
-const calienteOdds = (sport) =>
+const calienteLeague = (sport) =>
   cached(caliente.odds, sport, 10, async () => {
     const list = await papi("odds-by-tournaments", { bookmaker: "caliente", tournamentIds: ODDSPAPI_SPORT[sport].tournamentId });
     caliente.lastOkAt = new Date().toISOString();
     return Array.isArray(list) ? list : [];
   });
+
+// Primero toda la liga en 1 consulta; si el plan no lo permite, partido por partido
+async function calienteBook(sport, fixtureId) {
+  if (!caliente.byFixture) {
+    try {
+      return (await calienteLeague(sport)).find((o) => o.fixtureId === fixtureId)?.bookmakerOdds?.caliente;
+    } catch (e) {
+      if (e.status !== 403) throw e;
+      caliente.byFixture = true;
+      await new Promise((ok) => setTimeout(ok, 600)); // pausa mínima entre consultas
+    }
+  }
+  const data = await cached(caliente.odds, fixtureId, 10, async () => {
+    const d = await papi("odds", { fixtureId, bookmakers: "caliente" });
+    caliente.lastOkAt = new Date().toISOString();
+    return d;
+  });
+  return data?.bookmakerOdds?.caliente;
+}
 
 // Cada línea de spread es un mercado distinto: "deporte|línea del equipo 1" -> marketIds
 async function spreadMarkets() {
@@ -561,7 +582,7 @@ async function calientePrice(c) {
     return names.includes(home) && names.includes(away) && Math.abs(Date.parse(f.startTime) - start) < 12 * 3600e3;
   });
   if (!fixture) return null;
-  const book = (await calienteOdds(sport)).find((o) => o.fixtureId === fixture.fixtureId)?.bookmakerOdds?.caliente;
+  const book = await calienteBook(sport, fixture.fixtureId);
   if (!book) return null;
   const sideOne = nickname(fixture.participant1Name) === nickname(c.name);
   if (c.marketKey === "h2h") return openPrice(book, conf.moneyline, sideOne);
@@ -1158,24 +1179,39 @@ app.get("/test-tg", requireAdmin, async (_req, res) => {
   res.status(r.ok ? 200 : 502).json(r);
 });
 
-// Prueba de Caliente: gasta hasta 2 consultas de OddsPapi. ?sport=nfl para la NFL
+// Qué casas útiles en México trae el plan. No se devuelve la respuesta completa: puede traer datos de la cuenta
+async function planBooks() {
+  try {
+    const text = JSON.stringify(await papi("account", {}));
+    return ["caliente", "winpot.mx", "betano.mx", "betcris", "bet365", "pinnacle"].filter((b) => text.includes(`"${b}"`));
+  } catch (e) {
+    return `no se pudo revisar: ${e.message}`;
+  }
+}
+
+// Prueba de Caliente con el próximo partido: gasta hasta 4 consultas de OddsPapi. ?sport=nfl para la NFL
 app.get("/test-caliente", requireAdmin, async (req, res) => {
   if (!ODDSPAPI_KEY) return res.status(400).json({ ok: false, error: "Falta ODDSPAPI_KEY" });
   const sport = req.query.sport === "nfl" ? "americanfootball_nfl" : "basketball_nba";
+  let partidos = null;
   try {
-    const fixtures = await calienteFixtures(sport);
-    const odds = await calienteOdds(sport);
-    const id = ODDSPAPI_SPORT[sport].moneyline;
-    const games = fixtures.map((f) => {
-      const book = odds.find((o) => o.fixtureId === f.fixtureId)?.bookmakerOdds?.caliente;
-      const show = (one) => { const p = openPrice(book, id, one); return p ? showOdds(p) : null; };
-      return { start: f.startTime, [f.participant1Name]: show(true), [f.participant2Name]: show(false) };
-    });
+    const next = (await calienteFixtures(sport))
+      .filter((f) => Date.parse(f.startTime) > Date.now() && f.hasOdds !== false)
+      .sort((x, y) => Date.parse(x.startTime) - Date.parse(y.startTime));
+    partidos = next.length;
+    const f = next[0];
+    if (!f) return res.json({ ok: true, sport, partidos, nota: "No hay partidos próximos con momios", usadasHoy: state.oddspapi });
+    const book = await calienteBook(sport, f.fixtureId);
+    const show = (one) => { const p = openPrice(book, ODDSPAPI_SPORT[sport].moneyline, one); return p ? showOdds(p) : null; };
     caliente.error = null;
-    res.json({ ok: true, sport, partidos: games.length, conMomioDeCaliente: odds.filter((o) => o.bookmakerOdds?.caliente).length, usadasHoy: state.oddspapi, games });
+    res.json({
+      ok: Boolean(book), sport, partidos, consulta: caliente.byFixture ? "por partido" : "por liga",
+      ejemplo: { inicio: f.startTime, [f.participant1Name]: show(true), [f.participant2Name]: show(false) },
+      ...(book ? {} : { nota: "Caliente no trae este partido" }), usadasHoy: state.oddspapi,
+    });
   } catch (e) {
     caliente.error = { at: new Date().toISOString(), msg: e.message };
-    res.status(502).json({ ok: false, error: e.message, usadasHoy: state.oddspapi });
+    res.status(502).json({ ok: false, error: e.message, partidos, casasEnTuPlan: await planBooks(), usadasHoy: state.oddspapi });
   }
 });
 
