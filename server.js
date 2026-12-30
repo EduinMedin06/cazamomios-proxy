@@ -601,7 +601,7 @@ const minText = (american) => `👉 Tómala solo si tu casa paga <b>${fmtOdds(am
 function pickLabel(c) {
   if (isSoccer(c.ctx?.sport) && c.marketKey !== "h2h") {
     const league = LEAGUE_NAME[c.ctx.sport];
-    if (c.marketKey === "double_chance") return `${league} · Doble oportunidad: ${c.name}`;
+    if (c.marketKey === "double_chance") return `${league} · Gana ${c.name}`;
     if (c.marketKey === "both_teams_to_score") return `${league} · Ambos anotan: ${c.name === "Yes" ? "Sí" : "No"}`;
     return `${league} · ${c.name === "Over" ? "Más" : "Menos"} de ${c.point} ${SOCCER_TOTAL[c.marketKey][1]} (total del partido)`;
   }
@@ -1016,18 +1016,25 @@ async function sendAlerts(candidates) {
 /* ---------- Ficha de futbol: un mensaje por partido con todos los apartados ---------- */
 
 const FICHA = [
-  ["h2h", "🏆 Ganador (90 min)"], ["double_chance", "🛡 Doble oportunidad"], ["totals", "⚽ Goles"], ["both_teams_to_score", "🥅 Ambos anotan"],
+  ["result", "🏆 Resultado (90 min)"], ["totals", "⚽ Goles"], ["both_teams_to_score", "🥅 Ambos anotan"],
   ["total_corners", "🚩 Córners"], ["total_cards", "🟨 Tarjetas"], ["total_fouls", "✋ Faltas"], ["total_shots_on_target", "🎯 Tiros al arco del partido"],
 ];
 
 const fichaName = (c) =>
   c.marketKey === "both_teams_to_score" ? (c.name === "Yes" ? "Sí" : "No")
-    : SOCCER_TOTAL[c.marketKey] ? `${c.name === "Over" ? "Más" : "Menos"} de ${c.point}` : c.name;
+    : c.marketKey === "h2h" ? `Gana ${c.name}` : c.marketKey === "double_chance" ? `Gana ${c.name}` : SOCCER_TOTAL[c.marketKey] ? `${c.name === "Over" ? "Más" : "Menos"} de ${c.point}` : c.name;
 
 // La meta de cada apartado: ni la línea regalada (+0.5) ni la improbable
 function fichaPick(list, key, ctx, game) {
+  // Un solo resultado por partido: el favorito gana, o gana o empata si no es claro. Nunca las dos
+  if (key === "result") {
+    const fav = list.filter((c) => c.marketKey === "h2h").sort((a, b) => b.pMed - a.pMed)[0];
+    if (!fav) return undefined;
+    const safe = list.find((c) => c.marketKey === "double_chance" && c.name === `${fav.name} o empate`);
+    const pick = fav.pMed >= 0.6 || !safe ? fav : safe;
+    return { ...pick, hist: soccerHits(ctx, pick, game) };
+  }
   const options = list.filter((c) => c.marketKey === key).map((c) => ({ ...c, hist: soccerHits(ctx, c, game) }));
-  if (key === "h2h") return options.sort((a, b) => b.pMed - a.pMed)[0];
   return options
     .filter((c) => c.pMed >= 0.52 && c.pMed <= 0.78 && !(key === "totals" && c.point < 1))
     .filter((c) => !c.hist || c.hist.total < 6 || c.hist.hits / c.hist.total >= 0.4)
@@ -1151,9 +1158,12 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   const key = `${lineup ? "final" : "ficha"}|${game.id}`;
   if (state.sent.has(key)) return 0;
   const all = buildCandidates(books, true);
+  const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1) && c.name !== DC_ANY && !weakened(game, ctx, lineup, c)).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
   const rows = [], briefRows = [], missing = [];
   for (const [market, title] of FICHA) {
-    const c = fichaPick(all, market, ctx, game);
+    // Si la estrella es de resultado, esa es la única línea de resultado
+    const c = market === "result" && star && ["h2h", "double_chance"].includes(star.marketKey)
+      ? { ...star, hist: soccerHits(ctx, star, game) } : fichaPick(all, market, ctx, game);
     if (!c) { missing.push(title.replace(/^\S+ /, "")); continue; }
     briefRows.push(`${title}: <b>${esc(fichaName(c))}</b> (mín. ${fmtOdds(toAmerican(1 / c.pMed))})`);
     rows.push(`${title}: <b>${esc(fichaName(c))}</b> · ${(c.pMed * 100).toFixed(0)}% · mínimo ${fmtOdds(toAmerican(1 / c.pMed))}${c.hist ? ` · recientes ${c.hist.hits}/${c.hist.total}` : ""}`);
@@ -1162,7 +1172,6 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   if (rows.length + (shots.length ? 1 : 0) < 2) return 0; // aún hay pocos momios: se intenta en el siguiente ciclo
   if (!shots.length) missing.push("Tiros por jugador");
 
-  const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1) && !weakened(game, ctx, lineup, c)).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
   // El monto solo se da en la definitiva, ya con la alineación confirmada
   const canStake = Boolean(lineup) && star && DAILY_MAX_UNITS - state.units >= 0.5;
   const when = new Intl.DateTimeFormat("es-MX", { timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(game.commence_time));
