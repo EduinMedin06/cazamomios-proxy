@@ -42,7 +42,7 @@ const leaders = (competitor) =>
   (competitor?.leaders || [])
     .filter((c) => !/rating/i.test(c.name || ""))
     .map((c) => ({ stat: c.shortDisplayName || c.abbreviation || c.name, name: c.leaders?.[0]?.athlete?.displayName, value: c.leaders?.[0]?.displayValue }))
-    .filter((l) => l.name)
+    .filter((l, i, all) => l.name && all.findIndex((x) => x.stat === l.stat && x.name === l.name) === i)
     .slice(0, 3);
 
 async function scoreboard(path, fromMs, toMs) {
@@ -108,7 +108,7 @@ async function standings(path) {
         table.set(String(e.team?.id), {
           scored: perGame("avgPointsFor", "pointsFor"),
           allowed: perGame("avgPointsAgainst", "pointsAgainst"),
-          conference: conf.abbreviation || conf.name,
+          conference: [conf.abbreviation, conf.name].find((n) => n && !/\d{4}/.test(n)) || "",
           seed: stat("playoffSeed")?.value ?? stat("rank")?.value ?? null,
           status: mark === "e" ? "eliminado" : /^(x|y|z|\*)$/.test(mark) ? "clasificado" : null,
         });
