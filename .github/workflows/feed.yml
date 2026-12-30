@@ -24,6 +24,8 @@ jobs:
           node-version: 22
 
       - name: Generar feed
+        env:
+          NEWS_FEED_URL: https://raw.githubusercontent.com/${{ github.repository }}/feed/feed.json
         run: node scripts/build-feed.mjs
 
       - name: Publicar en la rama feed

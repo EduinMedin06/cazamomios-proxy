@@ -65,6 +65,7 @@ async function scoreboard(path, fromMs, toMs) {
       return (list.find((r) => r.type === "total") || list[0])?.summary || null;
     };
     return {
+      id: ev.id,
       seasonType: ev.season?.type ?? null,
       records: { home: record("home"), away: record("away") },
       leaders: { home: leaders(competitor("home")), away: leaders(competitor("away")) },
@@ -198,8 +199,102 @@ function teamCheck(sportKey, injured, starterMap) {
   return { blocked: reasons.length > 0, reasons, out: out.map((i) => i.name) };
 }
 
+// Estadísticas de partidos terminados: no cambian, así que se guardan en el propio feed y se piden una sola vez
+let matchStats = {};
+async function loadPreviousStats() {
+  if (!process.env.NEWS_FEED_URL) return;
+  try {
+    matchStats = (await getJson(process.env.NEWS_FEED_URL, 1)).matchStats || {};
+  } catch (e) {
+    console.error(`Sin estadísticas previas: ${e.message}`);
+  }
+}
+
+// Ejecuta tareas de pocas en pocas para no saturar ESPN ni la memoria
+async function pool(list, size, fn) {
+  const out = [];
+  for (let i = 0; i < list.length; i += size) out.push(...(await Promise.all(list.slice(i, i + size).map(fn))));
+  return out;
+}
+
+async function statsOf(leagueSlug, id) {
+  if (matchStats[id]) return matchStats[id];
+  try {
+    const data = await getJson(`${BASE}/soccer/${leagueSlug}/summary?event=${id}`, 2);
+    const sum = (name) => {
+      const values = (data.boxscore?.teams || []).map((t) => (t.statistics || []).find((s) => s.name === name)?.displayValue);
+      return values.length === 2 && values.every((v) => v !== undefined && v !== "" && Number.isFinite(Number(v)))
+        ? values.reduce((a, v) => a + Number(v), 0) : null;
+    };
+    const [corners, fouls, yellow, red] = ["wonCorners", "foulsCommitted", "yellowCards", "redCards"].map(sum);
+    if (corners === null && yellow === null) return null;
+    matchStats[id] = { corners, fouls, cards: yellow === null ? null : yellow + (red ?? 0) };
+    return matchStats[id];
+  } catch (e) {
+    console.error(`Estadísticas ${id}: ${e.message}`);
+    return null;
+  }
+}
+
+// Todas las competencias del equipo (liga, copas y Europa)
+async function teamSchedule(id) {
+  const read = async (query) => {
+    const data = await getJson(`${BASE}/soccer/all/teams/${id}/schedule${query}`, 2);
+    return (data.events || []).map((ev) => {
+      const comp = ev.competitions?.[0];
+      const me = comp?.competitors?.find((c) => String(c.team?.id ?? c.id) === String(id));
+      const rival = comp?.competitors?.find((c) => c !== me);
+      const goals = (c) => { const v = Number(c?.score?.value ?? c?.score?.displayValue ?? c?.score ?? NaN); return Number.isFinite(v) ? v : null; };
+      return {
+        id: String(ev.id), date: ev.date, slug: ev.league?.slug || "", league: ev.league?.name || ev.league?.slug || "",
+        state: comp?.status?.type?.state || (comp?.status?.type?.completed ? "post" : ""),
+        home: me?.homeAway === "home", rival: rival?.team?.displayName, gf: goals(me), ga: goals(rival),
+      };
+    }).filter((e) => e.date && e.rival);
+  };
+  const [past, future] = await Promise.all([read(""), read("?fixture=true")]);
+  return { past, future };
+}
+
+async function headToHead(path, id) {
+  const data = await getJson(`${BASE}/${path}/summary?event=${id}`, 2);
+  const list = Array.isArray(data.seasonseries) ? data.seasonseries : data.seasonseries ? [data.seasonseries] : [];
+  return list.flatMap((s) => s.events || [])
+    .filter((e) => /FULL_TIME|FINAL/.test(e.statusType?.name || "") && e.competitors?.length === 2)
+    .sort((a, b) => Date.parse(b.date) - Date.parse(a.date))
+    .slice(0, 5)
+    .map((e) => {
+      const side = (h) => e.competitors.find((c) => c.homeAway === h);
+      return { date: e.date.slice(0, 10), home: side("home")?.team?.displayName, away: side("away")?.team?.displayName, hg: Number(side("home")?.score), ag: Number(side("away")?.score) };
+    })
+    .filter((e) => e.home && e.away && Number.isFinite(e.hg) && Number.isFinite(e.ag));
+}
+
+// Historial y calendario. Si algo falla el partido se publica sin ese dato, nunca con uno inventado.
+async function enrichSoccer(sport, g, item, schedules) {
+  const start = Date.parse(g.date);
+  item.h2h = await headToHead(sport.path, g.id).catch((e) => (console.error(`Enfrentamientos ${g.id}: ${e.message}`), []));
+  const rests = [];
+  for (const side of ["home", "away"]) {
+    const id = String(g[side].id);
+    if (!schedules.has(id)) schedules.set(id, teamSchedule(id).catch((e) => (console.error(`Calendario ${id}: ${e.message}`), null)));
+    const cal = await schedules.get(id);
+    if (!cal) { rests.push(null); continue; }
+    const played = cal.past.filter((e) => e.state === "post" && Date.parse(e.date) < start && e.gf !== null && e.ga !== null)
+      .sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+    const next = cal.future.filter((e) => Date.parse(e.date) > start + 3 * 3600e3).sort((a, b) => Date.parse(a.date) - Date.parse(b.date))[0];
+    item.recent[side] = await pool(played.slice(0, 5), 3, async (e) => ({
+      date: e.date.slice(0, 10), league: e.league, slug: e.slug, home: e.home, rival: e.rival, gf: e.gf, ga: e.ga, ...(await statsOf(e.slug, e.id)),
+    }));
+    if (next) item.next[side] = { league: next.league, slug: next.slug, rival: next.rival, days: Math.round((Date.parse(next.date) - start) / 86400e3) };
+    const last = played[0];
+    rests.push(last ? Math.max(0, Math.round((start - Date.parse(last.date)) / 86400e3) - 1) : null);
+    item.restBySide[side] = rests.at(-1) ?? 0;
+  }
+  item.restKnown = rests.every((r) => r !== null);
+}
+
 // Futbol: marca, tabla y goles. Si ESPN no publica lesiones se dice (injuriesKnown: false), no se supone que no hay.
-// El descanso tampoco se calcula: faltarían los juegos de copas nacionales.
 async function buildSoccer(sport) {
   const now = Date.now();
   const [table, games, injuries] = await Promise.all([
@@ -208,7 +303,8 @@ async function buildSoccer(sport) {
     leagueInjuries(sport.path).catch(() => null),
   ]);
   const pre = games.filter((g) => g.state === "pre" && Date.parse(g.date) > now);
-  const items = pre.map((g) => {
+  const schedules = new Map();
+  const items = await pool(pre, 2, async (g) => {
     const item = {
       sport: sport.key,
       event: `${g.away.displayName} @ ${g.home.displayName}`,
@@ -219,6 +315,9 @@ async function buildSoccer(sport) {
       injuriesBySide: { home: [], away: [] },
       restBySide: { home: 0, away: 0 },
       restKnown: false,
+      recent: { home: [], away: [] },
+      next: {},
+      h2h: [],
       teamCheck: {},
       standings: {},
       leaders: {},
@@ -233,6 +332,7 @@ async function buildSoccer(sport) {
       item.injuriesBySide[side] = injured.map((i) => `${i.name} (${i.pos || "?"}, ${i.status})`);
       item.teamCheck[side] = { blocked: false, reasons: [], out: [] };
     }
+    if (Date.parse(g.date) - now < 48 * 3600e3) await enrichSoccer(sport, g, item, schedules);
     return item;
   });
   console.log(`${sport.key}: ${items.length} partidos, tabla ${table.size} equipos, lesiones ${injuries ? "sí" : "no disponibles"}`);
@@ -303,6 +403,7 @@ async function buildSport(sport) {
   return { items, expected: pre.length };
 }
 
+await loadPreviousStats();
 const items = [];
 const errors = [];
 let expected = 0;
@@ -320,6 +421,8 @@ for (const sport of SPORTS) {
 // Si todo falló, salir con error para que el workflow salga en rojo y el feed viejo caduque.
 if (errors.length === SPORTS.length || (expected > 0 && items.length === 0)) process.exit(1);
 
+// Solo se conservan los partidos más recientes para que el archivo no crezca sin límite
+matchStats = Object.fromEntries(Object.entries(matchStats).slice(-1500));
 await mkdir(dirname(OUT), { recursive: true });
-await writeFile(OUT, JSON.stringify({ generatedAt: new Date().toISOString(), source: "ESPN", errors, items }));
+await writeFile(OUT, JSON.stringify({ generatedAt: new Date().toISOString(), source: "ESPN", errors, items, matchStats }));
 console.log(`Escrito ${OUT} con ${items.length} partidos`);

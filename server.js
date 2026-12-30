@@ -24,6 +24,7 @@ const PROPLINE_API_KEY = env.PROPLINE_API_KEY || "";
 const PROPLINE_BASE = env.PROPLINE_API_BASE || "https://api.prop-line.com/v1";
 const PROPLINE_SPORT = { basketball_nba: "basketball_nba", americanfootball_nfl: "football_nfl",
   soccer_epl: "soccer_epl", soccer_la_liga: "soccer_la_liga", soccer_uefa_champions_league: "soccer_uefa_champions_league" };
+const DC_ANY = "Cualquiera de los dos gana (sin empate)";
 const LEAGUE_NAME = { soccer_epl: "Premier League", soccer_la_liga: "LaLiga", soccer_uefa_champions_league: "Champions League" };
 const isSoccer = (sport) => String(sport || "").startsWith("soccer_");
 const PROPLINE_INTERVAL_MIN = num("PROPLINE_INTERVAL_MIN", 20);
@@ -90,6 +91,11 @@ const PROP_MARKETS = {
   basketball_nba: ["player_points", "player_rebounds", "player_assists", "player_points_rebounds_assists"],
   americanfootball_nfl: ["player_pass_yds", "player_rush_yds", "player_reception_yds"],
 };
+// Futbol: ganador y goles llegan por liga; esto se pide por partido
+const SOCCER_EVENT_MARKETS = ["double_chance", "both_teams_to_score", "total_corners", "total_cards"];
+for (const s of Object.keys(LEAGUE_NAME)) PROP_MARKETS[s] = SOCCER_EVENT_MARKETS;
+const MIN_BOOKS_CARDS = num("MIN_BOOKS_CARDS", 2); // muy pocas casas publican tarjetas
+const SOCCER_TOTAL = { totals: ["goals", "goles"], total_corners: ["corners", "córners"], total_cards: ["cards", "tarjetas"] };
 const UNIT_LABEL = {
   player_points_rebounds_assists: "pts+reb+ast",
   player_points: "pts",
@@ -249,7 +255,81 @@ function gameSpread(game) {
   return lines.length ? median(lines) : null;
 }
 
+const dayText = (n) => (n === 1 ? "1 día" : `${n} días`);
+const isEurope = (slug) => /^uefa\./.test(slug || "");
+// Un partido importante cerca puede hacer que el equipo guarde titulares o cuide amonestaciones
+const bigNext = (ctx, side) => {
+  const n = ctx?.next?.[side];
+  return n && n.days <= 4 && isEurope(n.slug) && !isEurope(SOCCER_SLUG[ctx.sport]) ? n : null;
+};
+const SOCCER_SLUG = { soccer_epl: "eng.1", soccer_la_liga: "esp.1", soccer_uefa_champions_league: "uefa.champions" };
+
+function tableZone(ctx, side) {
+  const rank = ctx?.standings?.[side]?.seed;
+  if (!Number.isFinite(rank)) return "";
+  if (ctx.sport === "soccer_uefa_champions_league") return rank <= 8 ? "pase directo" : rank <= 24 ? "zona de repechaje" : "fuera de clasificación";
+  return rank <= 4 ? "puestos de Champions" : rank <= 7 ? "cerca de puestos europeos" : rank >= 18 ? "zona de descenso" : rank >= 15 ? "cerca del descenso" : "media tabla";
+}
+
+// Cuántos de los últimos partidos habrían cumplido esta misma apuesta. null = sin datos suficientes
+function soccerHits(ctx, c, game) {
+  const recent = ctx?.recent || {};
+  const teamGames = (side) => (recent[side] || []).filter((m) => Number.isFinite(m.gf) && Number.isFinite(m.ga));
+  let results;
+  if (c.marketKey === "h2h" || (c.marketKey === "double_chance" && c.name !== DC_ANY)) {
+    const side = c.name.startsWith(game.home_team) ? "home" : "away";
+    results = teamGames(side).map((m) => (c.marketKey === "h2h" ? m.gf > m.ga : m.gf >= m.ga));
+  } else {
+    const all = [...teamGames("home"), ...teamGames("away")];
+    if (c.name === DC_ANY) results = all.map((m) => m.gf !== m.ga);
+    else if (c.marketKey === "both_teams_to_score") results = all.map((m) => (m.gf > 0 && m.ga > 0) === (c.name === "Yes"));
+    else {
+      const field = SOCCER_TOTAL[c.marketKey]?.[0];
+      const values = all.map((m) => (field === "goals" ? m.gf + m.ga : m[field])).filter(Number.isFinite);
+      results = values.map((v) => (c.name === "Over" ? v > c.point : v < c.point));
+    }
+  }
+  return results.length ? { hits: results.filter(Boolean).length, total: results.length } : null;
+}
+
+function evaluateSoccer(game, ctx, c) {
+  const reasons = [];
+  let blocked = null;
+  let score = 0;
+  const manual = state.manual.get(norm(`${game.away_team} @ ${game.home_team}`)) || [];
+  const side = c.name.startsWith(game.home_team) ? "home" : c.name.startsWith(game.away_team) ? "away" : null;
+  if (manual.length) blocked = "bloqueo manual";
+  if (["h2h"].includes(c.marketKey) && !side) blocked ||= "equipo no identificado";
+  if (STRICT_VERIFIED && !isFresh(ctx)) blocked ||= "sin reporte fresco";
+
+  const h = soccerHits(ctx, c, game);
+  const needsHistory = c.marketKey !== "h2h" && c.marketKey !== "double_chance";
+  const enough = needsHistory ? 6 : 4;
+  if (h && h.total >= enough) {
+    // El historial solo sirve para descartar o desempatar: la probabilidad sigue saliendo de los momios
+    if (h.hits / h.total < 0.4) blocked ||= `historial reciente en contra (${h.hits} de ${h.total})`;
+    score += Math.round((h.hits / h.total - 0.5) * 30);
+    reasons.push(`Se cumplió en ${h.hits} de ${h.total} partidos recientes`);
+  } else if (c.marketKey === "total_corners" || c.marketKey === "total_cards") blocked ||= "sin historial suficiente de córners o tarjetas";
+  else reasons.push("Historial insuficiente");
+
+  if (side) {
+    const opp = side === "home" ? "away" : "home";
+    reasons.push(side === "home" ? "Local" : "Visitante");
+    if (side === "home") score += 10;
+    if (bigNext(ctx, side)) score -= 12;
+    if (bigNext(ctx, opp)) score += 6;
+    if (ctx.restKnown) score += Math.max(-10, Math.min(10, (ctx.restBySide[side] - ctx.restBySide[opp]) * 3));
+    const net = (s) => (ctx.standings?.[s]?.scored ?? NaN) - (ctx.standings?.[s]?.allowed ?? NaN);
+    if (Number.isFinite(net(side) - net(opp))) score += Math.round(Math.max(-10, Math.min(10, (net(side) - net(opp)) * 5)));
+  }
+  if (ctx?.injuriesKnown === false) reasons.push("⚠️ Lesiones sin verificar: revisa la alineación");
+  reasons.push(`Parte hace ${ageMinutes(ctx)}m`);
+  return { blocked, score, reasons };
+}
+
 function evaluatePick(game, ctx, c) {
+  if (isSoccer(ctx?.sport)) return evaluateSoccer(game, ctx, c);
   const reasons = [];
   let blocked = null;
   let side = null;
@@ -338,19 +418,23 @@ function buildCandidates(bookmakers = [], soccer = false) {
       const pairs = new Map();
       for (const o of m.outcomes || []) {
         const line =
-          m.key === "h2h" ? "" : m.key === "spreads" ? Math.abs(o.point) : `${o.description}|${o.point}`;
+          ["h2h", "double_chance", "both_teams_to_score"].includes(m.key) ? "" : soccer ? `${o.point}` : m.key === "spreads" ? Math.abs(o.point) : `${o.description}|${o.point}`;
         if (!pairs.has(line)) pairs.set(line, []);
         pairs.get(line).push(o);
       }
       for (const pair of pairs.values()) {
-        const ways = soccer && m.key === "h2h" ? 3 : 2;
+        const ways = soccer && (m.key === "h2h" || m.key === "double_chance") ? 3 : 2;
         if (pair.length !== ways || pair.some((o) => !o.price)) continue;
-        if (ways === 3 && !pair.some((o) => o.name === "Draw")) continue;
+        if (m.key === "h2h" && ways === 3 && !pair.some((o) => o.name === "Draw")) continue;
+        if (m.key === "double_chance" && (!pair.every((o) => o.dc) || new Set(pair.map((o) => o.name)).size !== 3)) continue;
+        // Líneas enteras (3.0) pueden devolver la apuesta y las de cuarto partirla: solo medias
+        if (soccer && SOCCER_TOTAL[m.key] && Math.abs(pair[0].point % 1) !== 0.5) continue;
         const implied = pair.map((o) => 1 / toDecimal(o.price));
-        const total = implied.reduce((a, b) => a + b, 0);
+        // En doble oportunidad cada resultado se cuenta dos veces: las tres opciones suman 2
+        const total = implied.reduce((a, b) => a + b, 0) / (m.key === "double_chance" ? 2 : 1);
         pair.forEach((o, i) => {
           if (ways === 3 && o.name === "Draw") return; // solo se recomiendan equipos
-          const key = `${m.key}|${o.name}|${o.description || ""}|${o.point ?? ""}`;
+          const key = `${m.key}|${o.name}|${soccer ? "" : o.description || ""}|${o.point ?? ""}`;
           if (!groups.has(key)) {
             groups.set(key, {
               marketKey: m.key,
@@ -370,7 +454,7 @@ function buildCandidates(bookmakers = [], soccer = false) {
     }
   }
   return [...groups.values()]
-    .filter((g) => g.prices.length >= MIN_BOOKS)
+    .filter((g) => g.prices.length >= (g.marketKey === "total_cards" ? MIN_BOOKS_CARDS : MIN_BOOKS))
     .map((g) => {
       const best = g.prices.reduce((a, b) => (toDecimal(b.price) > toDecimal(a.price) ? b : a));
       const pMed = median(g.fair);
@@ -450,7 +534,36 @@ function mismatchText(c) {
     .join("");
 }
 
+const shortLeague = (m) => String(m.league || m.slug).replace(/^English |^Spanish |^UEFA /, "");
+const avg = (list) => (list.length ? (list.reduce((a, b) => a + b, 0) / list.length).toFixed(1) : null);
+
+function soccerText(c) {
+  const ctx = c.ctx;
+  let out = "";
+  for (const side of ["away", "home"]) {
+    const team = side === "home" ? c.game.home_team : c.game.away_team;
+    const recent = ctx.recent?.[side] || [];
+    out += `<b>${esc(team)}</b>${tableZone(ctx, side) ? ` (${tableZone(ctx, side)})` : ""}\n`;
+    if (recent.length) {
+      const line = recent.map((m) => `${m.gf > m.ga ? "G" : m.gf < m.ga ? "P" : "E"} ${m.gf}-${m.ga} ${m.home ? "vs" : "en"} ${m.rival} [${shortLeague(m)}]`);
+      out += `  Últimos ${recent.length}: ${esc(line.join("; "))}\n`;
+      const means = [["corners", "córners"], ["cards", "tarjetas"], ["fouls", "faltas"]]
+        .map(([k, label]) => { const v = avg(recent.map((m) => m[k]).filter(Number.isFinite)); return v && `${v} ${label}`; }).filter(Boolean);
+      if (means.length) out += `  Promedio por partido (ambos equipos): ${means.join(", ")}\n`;
+    }
+    const n = ctx.next?.[side];
+    if (n) {
+      out += `  Después: ${esc(n.rival)} en ${dayText(n.days)} [${esc(shortLeague(n))}]` +
+        `${bigNext(ctx, side) ? " ⚠️ podría guardar titulares o cuidar tarjetas" : ""}\n`;
+    }
+  }
+  if (ctx.restKnown) out += `Descanso: ${dayText(ctx.restBySide.away)} vs ${dayText(ctx.restBySide.home)}\n`;
+  if (ctx.h2h?.length) out += `Entre ellos: ${esc(ctx.h2h.map((m) => `${m.home} ${m.hg}-${m.ag} ${m.away} (${m.date.slice(0, 4)})`).join("; "))}\n`;
+  return out;
+}
+
 function matchupText(c) {
+  if (isSoccer(c.ctx?.sport)) return soccerText(c);
   const ctx = c.ctx;
   if (!ctx?.standings) return "";
   return mismatchText(c) + ["away", "home"]
@@ -475,6 +588,12 @@ function matchupText(c) {
 const minText = (american) => `👉 Tómala solo si tu casa paga <b>${fmtOdds(american)}</b> o mejor, con la misma línea\n`;
 
 function pickLabel(c) {
+  if (isSoccer(c.ctx?.sport) && c.marketKey !== "h2h") {
+    const league = LEAGUE_NAME[c.ctx.sport];
+    if (c.marketKey === "double_chance") return `${league} · Doble oportunidad: ${c.name}`;
+    if (c.marketKey === "both_teams_to_score") return `${league} · Ambos anotan: ${c.name === "Yes" ? "Sí" : "No"}`;
+    return `${league} · ${c.name === "Over" ? "Más" : "Menos"} de ${c.point} ${SOCCER_TOTAL[c.marketKey][1]} (total del partido)`;
+  }
   if (c.marketKey === "h2h" && isSoccer(c.ctx?.sport)) return `Derecha ${LEAGUE_NAME[c.ctx.sport]}: gana ${c.name} en 90 min (si empatan, pierde)`;
   if (c.marketKey === "h2h") return `Derecha Ganador: ${c.name}`;
   if (c.marketKey === "spreads") return `Derecha Spread: ${c.name} ${fmtOdds(c.point)}`;
@@ -1096,10 +1215,10 @@ function cleanBooks(bookmakers, rename) {
       markets: (b.markets || []).map((m) => ({
         key: m.key,
         outcomes: (m.outcomes || []).map((o) => ({
-          ...o,
+          name: fix(o),
+          ...(o.dc ? { dc: true } : {}),
           price: Number(o.price),
           point: o.point === undefined || o.point === null ? o.point : Number(o.point),
-          name: fix(o),
           description: o.description ? o.description.replace(/\s*\([^)]*\)\s*$/, "") : o.description,
         })),
       })),
@@ -1107,6 +1226,18 @@ function cleanBooks(bookmakers, rename) {
 }
 
 const clubName = (s) => norm(s).split(" ").filter((w) => !/^(fc|cf|afc|sc|ac|rc|rcd|cd|ud|sd|club|de|the)$/.test(w)).join(" ");
+
+// "Local/Draw", "Local or Draw", "1X"... -> un solo nombre por opción
+function doubleChance(name, fix, home, away) {
+  const code = { "1X": [home, "Draw"], "X2": [away, "Draw"], "12": [home, away] }[String(name).trim().toUpperCase()];
+  const parts = code || String(name).split(/\s*\/\s*|\s+or\s+/i).map((p) => p.trim()).filter(Boolean);
+  if (parts.length !== 2) return null;
+  const names = code || parts.map(fix);
+  if (names.includes(home) && names.includes(away)) return DC_ANY;
+  if (!names.includes("Draw")) return null;
+  const team = names.find((n) => n === home || n === away);
+  return team ? `${team} o empate` : null;
+}
 
 // Futbol: se empareja por el id de ESPN que manda PropLine ("espn.soccer:363"); "City" o "United" no distinguen equipos
 function soccerFromPropLine(event, items) {
@@ -1122,6 +1253,8 @@ function soccerFromPropLine(event, items) {
   const [away, home] = item ? item.event.split(" @ ") : [event.away_team, event.home_team];
   const rename = (o) => {
     const n = clubName(o.name);
+    const dc = doubleChance(o.name, (part) => rename({ name: part }), home, away);
+    if (dc) { o.dc = true; return dc; }
     if (o.side === "draw" || /^(draw|tie|empate|x)$/.test(n)) return "Draw";
     if (o.side === "home" || n === clubName(event.home_team) || n === clubName(home)) return home;
     if (o.side === "away" || n === clubName(event.away_team) || n === clubName(away)) return away;
@@ -1158,7 +1291,7 @@ function fromPropLine(event, items) {
 // PropLine primero; The Odds API queda de respaldo si falla
 async function getGames(sport, items) {
   if (PROPLINE_API_KEY && due(sport, PROPLINE_INTERVAL_MIN)) {
-    const data = await plFetch(`/sports/${PROPLINE_SPORT[sport]}/odds`, isSoccer(sport) ? ["h2h"] : BASE_MARKETS, sport);
+    const data = await plFetch(`/sports/${PROPLINE_SPORT[sport]}/odds`, isSoccer(sport) ? ["h2h", "totals"] : BASE_MARKETS, sport);
     if (Array.isArray(data)) {
       state.provider = "propline";
       state.lastFetch.set(sport, Date.now());
