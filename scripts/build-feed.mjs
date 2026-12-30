@@ -218,7 +218,7 @@ async function pool(list, size, fn) {
 }
 
 async function statsOf(leagueSlug, id) {
-  if (matchStats[id]?.players) return matchStats[id];
+  if (matchStats[id]?.v === 2) return matchStats[id];
   try {
     const data = await getJson(`${BASE}/soccer/${leagueSlug}/summary?event=${id}`, 2);
     const sum = (name) => {
@@ -228,7 +228,7 @@ async function statsOf(leagueSlug, id) {
     };
     const [corners, fouls, yellow, red] = ["wonCorners", "foulsCommitted", "yellowCards", "redCards"].map(sum);
     if (corners === null && yellow === null) return null;
-    // Tiros por jugador: solo quienes sí jugaron. [tiros, tiros al arco]
+    // Solo quienes sí jugaron: [tiros, tiros al arco, 1 si fue titular]
     const players = {};
     for (const t of data.rosters || []) {
       for (const p of t.roster || []) {
@@ -236,12 +236,12 @@ async function statsOf(leagueSlug, id) {
         const [shots, onTarget] = [stat("totalShots"), stat("shotsOnTarget")];
         const entered = p.subbedIn === true || p.subbedIn?.didSub === true;
         if ((p.starter || entered) && p.athlete?.displayName && Number.isFinite(shots) && Number.isFinite(onTarget)) {
-          (players[String(t.team?.id)] ||= {})[norm(p.athlete.displayName)] = [shots, onTarget];
+          (players[String(t.team?.id)] ||= {})[p.athlete.displayName] = [shots, onTarget, p.starter ? 1 : 0];
         }
       }
     }
     delete matchStats[id];
-    matchStats[id] = { corners, fouls, sot: sum("shotsOnTarget"), cards: yellow === null ? null : yellow + (red ?? 0), players };
+    matchStats[id] = { v: 2, corners, fouls, sot: sum("shotsOnTarget"), cards: yellow === null ? null : yellow + (red ?? 0), players };
     return matchStats[id];
   } catch (e) {
     console.error(`Estadísticas ${id}: ${e.message}`);
@@ -296,11 +296,20 @@ async function enrichSoccer(sport, g, item, schedules) {
     const played = cal.past.filter((e) => e.state === "post" && Date.parse(e.date) < start && e.gf !== null && e.ga !== null)
       .sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
     const next = cal.future.filter((e) => Date.parse(e.date) > start + 3 * 3600e3).sort((a, b) => Date.parse(a.date) - Date.parse(b.date))[0];
+    const starts = new Map();
+    let counted = 0;
     item.recent[side] = await pool(played.slice(0, 5), 3, async (e) => {
-      const { players, ...stats } = (await statsOf(e.slug, e.id)) || {};
-      for (const [name, v] of Object.entries(players?.[id] || {})) ((item.shots ||= {})[name] ||= []).push(v);
+      const { players, v: _version, ...stats } = (await statsOf(e.slug, e.id)) || {};
+      const mine = Object.entries(players?.[id] || {});
+      if (mine.length) counted++;
+      for (const [name, v] of mine) {
+        ((item.shots ||= {})[norm(name)] ||= []).push(v.slice(0, 2));
+        if (v[2]) starts.set(name, (starts.get(name) || 0) + 1);
+      }
       return { date: e.date.slice(0, 10), league: e.league, slug: e.slug, home: e.home, rival: e.rival, gf: e.gf, ga: e.ga, ...stats };
     });
+    // Titulares habituales: abrieron al menos 3 de los últimos 5 partidos
+    if (counted >= 4) item.regulars[side] = [...starts].filter(([, n]) => n >= 3).map(([name, n]) => ({ name, starts: n, of: counted }));
     if (next) item.next[side] = { league: next.league, slug: next.slug, rival: next.rival, days: Math.round((Date.parse(next.date) - start) / 86400e3) };
     const last = played[0];
     rests.push(last ? Math.max(0, Math.round((start - Date.parse(last.date)) / 86400e3) - 1) : null);
@@ -333,6 +342,8 @@ async function buildSoccer(sport) {
       recent: { home: [], away: [] },
       next: {},
       h2h: [],
+      regulars: {},
+      espnId: String(g.id),
       teamCheck: {},
       standings: {},
       leaders: {},

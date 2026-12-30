@@ -51,6 +51,9 @@ const LECTOR_DAILY_USD = num("LECTOR_DAILY_USD", 0.15); // el plan gratis de Api
 const LECTOR_COST = { search_events: 0.003, get_event_odds: 0.01 };
 
 const ESPN_WEB_BASE = env.ESPN_WEB_BASE || "https://site.web.api.espn.com/apis/common/v3/sports";
+const ESPN_SITE_BASE = env.ESPN_SITE_BASE || "https://site.api.espn.com/apis/site/v2/sports";
+const LINEUP_MIN = num("LINEUP_MIN", 90); // desde cuántos minutos antes se busca la alineación
+const SOCCER_INTERVAL_MIN = num("SOCCER_INTERVAL_MIN", 9);
 const POLL_SECONDS = num("POLL_SECONDS", 600);
 const BANKROLL = num("BANKROLL_MXN", 600);
 const UNIT = num("UNIT_MXN", 100);
@@ -872,7 +875,7 @@ async function tgCall(method, payload) {
 }
 
 function memoryText() {
-  const sent = [...state.sent].filter(([, t]) => Date.now() - t < 48 * 3600e3).sort((a, b) => b[1] - a[1]).slice(0, 40);
+  const sent = [...state.sent].filter(([, t]) => Date.now() - t < 48 * 3600e3).sort((a, b) => b[1] - a[1]).slice(0, 80);
   const data = {
     day: state.day, units: state.units, credits: state.credits, propline: state.propline, oddspapi: state.oddspapi, lectorUsd: state.lectorUsd,
     fallbackDay: state.fallbackDay, styleDay: state.styleDay, styleCount: state.styleCount,
@@ -1028,7 +1031,7 @@ function fichaPick(list, key, ctx, game) {
 }
 
 // Tiros por jugador: las casas solo ofrecen "N o más", sin el lado contrario, así que no se puede quitar su comisión
-function playerShots(books, ctx) {
+function playerShots(books, ctx, lineup) {
   const groups = new Map();
   for (const b of books) {
     for (const m of b.markets) {
@@ -1047,6 +1050,7 @@ function playerShots(books, ctx) {
   }
   const best = new Map();
   for (const g of groups.values()) {
+    if (lineup && !lineup.starters.has(norm(g.player))) continue; // con alineación, solo titulares
     const games = ctx.shots?.[norm(g.player)] || [];
     const hits = games.filter((v) => v[g.kind] >= g.n).length;
     const implied = median(g.prices.map((p) => 1 / toDecimal(p.price)));
@@ -1059,8 +1063,50 @@ function playerShots(books, ctx) {
   return [...best.values()].sort((a, b) => b.rate - a.rate || b.total - a.total || b.implied - a.implied).slice(0, 5);
 }
 
-async function sendFicha(game, ctx, books, passed) {
-  const key = `ficha|${game.id}`;
+// Alineación oficial en ESPN. null = todavía no sale (nunca se supone)
+async function getLineup(ctx) {
+  if (!ctx.espnId || !ctx.teamIds) return null;
+  try {
+    const r = await fetch(`${ESPN_SITE_BASE}/soccer/${SOCCER_SLUG[ctx.sport]}/summary?event=${ctx.espnId}`, { signal: AbortSignal.timeout(20000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const rosters = (await r.json()).rosters || [];
+    const lineup = { starters: new Set(), missing: {}, formation: {} };
+    for (const side of ["home", "away"]) {
+      const team = rosters.find((t) => String(t.team?.id) === ctx.teamIds[side]);
+      const names = (team?.roster || []).filter((p) => p.athlete?.displayName);
+      const xi = names.filter((p) => p.starter === true).map((p) => norm(p.athlete.displayName));
+      if (xi.length !== 11) return null;
+      xi.forEach((n) => lineup.starters.add(n));
+      const squad = new Set(names.map((p) => norm(p.athlete.displayName)));
+      lineup.formation[side] = team.formation || null;
+      lineup.missing[side] = ctx.regulars?.[side]
+        ? ctx.regulars[side].filter((p) => !xi.includes(norm(p.name))).map((p) => ({ ...p, bench: squad.has(norm(p.name)) }))
+        : null;
+    }
+    return lineup;
+  } catch (e) {
+    console.error(`Alineación ${ctx.event}: ${e.message}`);
+    return null;
+  }
+}
+
+function lineupText(game, lineup) {
+  return ["away", "home"].map((side) => {
+    const team = side === "home" ? game.home_team : game.away_team;
+    const miss = lineup.missing[side];
+    const detail = !miss ? "sin historial para comparar"
+      : !miss.length ? "juega con sus habituales"
+        : `${miss.length >= 3 ? "⚠️ " : ""}${miss.length === 1 ? "no abre 1 titular habitual" : `no abren ${miss.length} titulares habituales`}: ${miss.map((p) => `${p.name} (${p.bench ? "banca" : "no convocado"})`).join(", ")}`;
+    return `<b>${esc(team)}</b>${lineup.formation[side] ? ` ${esc(lineup.formation[side])}` : ""}: ${esc(detail)}\n`;
+  }).join("");
+}
+
+// Con 3 o más habituales fuera no se recomienda ese equipo
+const weakened = (game, lineup, c) =>
+  ["home", "away"].some((side) => c.name.startsWith(side === "home" ? game.home_team : game.away_team) && (lineup.missing[side] || []).length >= 3);
+
+async function sendFicha(game, ctx, books, passed, lineup) {
+  const key = `${lineup ? "final" : "ficha"}|${game.id}`;
   if (state.sent.has(key)) return 0;
   const all = buildCandidates(books, true);
   const rows = [], missing = [];
@@ -1069,25 +1115,28 @@ async function sendFicha(game, ctx, books, passed) {
     if (!c) { missing.push(title.replace(/^\S+ /, "")); continue; }
     rows.push(`${title}: <b>${esc(fichaName(c))}</b> · ${(c.pMed * 100).toFixed(0)}% · mínimo ${fmtOdds(toAmerican(1 / c.pMed))}${c.hist ? ` · recientes ${c.hist.hits}/${c.hist.total}` : ""}`);
   }
-  const shots = playerShots(books, ctx);
+  const shots = playerShots(books, ctx, lineup);
   if (rows.length + (shots.length ? 1 : 0) < 2) return 0; // aún hay pocos momios: se intenta en el siguiente ciclo
   if (!shots.length) missing.push("Tiros por jugador");
 
-  const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1)).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
-  const canStake = star && DAILY_MAX_UNITS - state.units >= 0.5;
+  const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1) && !(lineup && weakened(game, lineup, c))).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
+  // El monto solo se da en la definitiva, ya con la alineación confirmada
+  const canStake = Boolean(lineup) && star && DAILY_MAX_UNITS - state.units >= 0.5;
   const when = new Intl.DateTimeFormat("es-MX", { timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(game.commence_time));
   const head =
-    `<b>⚽ FICHA · ${LEAGUE_NAME[ctx.sport]}</b>\n<b>${esc(game.away_team)} @ ${esc(game.home_team)}</b> (${esc(when)})\n\n` +
+    `<b>⚽ FICHA ${lineup ? "DEFINITIVA ✅" : "PREVIA"} · ${LEAGUE_NAME[ctx.sport]}</b>\n<b>${esc(game.away_team)} @ ${esc(game.home_team)}</b> (${esc(when)})\n\n` +
+    (lineup ? `<b>📋 Alineación confirmada</b>\n${lineupText(game, lineup)}\n`
+      : `⏳ Todavía no sale la alineación (normalmente 1 hora antes). <b>No metas nada aún</b>: te mando la definitiva\n\n`) +
     (star
       ? `⭐ <b>Pasó tus filtros:</b> ${esc(pickLabel(star))}\n${(star.pMed * 100).toFixed(1)}% · ${minText(toAmerican((1 + star.minEdge / 100) / star.pMed))}` +
-        (canStake ? `Stake: <b>0.5u ($${(0.5 * UNIT).toFixed(0)} MXN)</b> | Hoy: ${state.units + 0.5}/${DAILY_MAX_UNITS}u\n` : `Tope diario alcanzado: hoy ya no la metas\n`)
+        (canStake ? `Stake: <b>0.5u ($${(0.5 * UNIT).toFixed(0)} MXN)</b> | Hoy: ${state.units + 0.5}/${DAILY_MAX_UNITS}u\n` : lineup ? `Tope diario alcanzado: hoy ya no la metas\n` : `Falta confirmar con la alineación\n`)
       : `Ninguna opción pasó todos tus filtros. Lo de abajo es orientación, no recomendación\n`) +
     `\n<b>Opción por apartado</b>\n${rows.join("\n")}\n` +
     (shots.length
-      ? `\n<b>👤 Tiros por jugador</b> (si es titular)\n${shots.map((s) => `${esc(s.player)}: <b>${s.n}+ ${s.kind ? "al arco" : "tiros"}</b> · cumplió ${s.hits}/${s.total} · paga ${fmtOdds(s.top.price)} (${esc(s.top.book)})`).join("\n")}\n`
+      ? `\n<b>👤 Tiros por jugador</b>${lineup ? " (titulares confirmados)" : " (si es titular)"}\n${shots.map((s) => `${esc(s.player)}: <b>${s.n}+ ${s.kind ? "al arco" : "tiros"}</b> · cumplió ${s.hits}/${s.total} · paga ${fmtOdds(s.top.price)} (${esc(s.top.book)})`).join("\n")}\n`
       : "") +
     (missing.length ? `\nSin opción clara o sin momios: ${esc(missing.join(", "))}\n` : "") +
-    `\n⚠️ No las metas todas: son del mismo partido y pueden perder juntas. Lesiones sin verificar, revisa la alineación\n`;
+    `\n⚠️ No las metas todas: son del mismo partido y pueden perder juntas\n`;
   const context = `\n<b>Cómo llegan</b>\n${soccerText({ game, ctx })}`;
   const res = await sendTelegram(head.length + context.length < 3900 ? head + context : head);
   if (!res.ok) return 0;
@@ -1388,7 +1437,7 @@ function fromPropLine(event, items) {
 
 // PropLine primero; The Odds API queda de respaldo si falla
 async function getGames(sport, items) {
-  if (PROPLINE_API_KEY && due(sport, PROPLINE_INTERVAL_MIN)) {
+  if (PROPLINE_API_KEY && due(sport, isSoccer(sport) ? SOCCER_INTERVAL_MIN : PROPLINE_INTERVAL_MIN)) {
     const data = await plFetch(`/sports/${PROPLINE_SPORT[sport]}/odds`, isSoccer(sport) ? ["h2h", "totals"] : BASE_MARKETS, sport);
     if (Array.isArray(data)) {
       state.provider = "propline";
@@ -1410,7 +1459,7 @@ async function getGames(sport, items) {
 async function getProps(sport, game) {
   const label = `props ${game.away_team} @ ${game.home_team}`;
   if (game.provider === "propline") {
-    if (!due(game.id, PROPLINE_INTERVAL_MIN)) return null;
+    if (!due(game.id, isSoccer(sport) ? SOCCER_INTERVAL_MIN : PROPLINE_INTERVAL_MIN)) return null;
     const data = await plFetch(`/sports/${PROPLINE_SPORT[sport]}/events/${game.providerId}/odds`, PROP_MARKETS[sport], label);
     if (!data) return null;
     state.lastFetch.set(game.id, Date.now());
@@ -1473,10 +1522,14 @@ async function scanLoop() {
         if (STRICT_VERIFIED && (!ctx || !isFresh(ctx))) continue;
         if (isSoccer(sport)) {
           stats.games++;
-          if (!ctx || Date.parse(g.commence_time) - now > PROPS_WINDOW_HOURS * 3600e3 || state.sent.has(`ficha|${g.id}`)) continue;
+          const left = Date.parse(g.commence_time) - now;
+          if (!ctx || left > PROPS_WINDOW_HOURS * 3600e3 || state.sent.has(`final|${g.id}`)) continue;
+          const lineup = left <= LINEUP_MIN * 60000 ? await getLineup(ctx) : null;
+          if (lineup) stats.lineups = (stats.lineups || 0) + 1;
+          if (!lineup && state.sent.has(`ficha|${g.id}`)) continue;
           const extra = (await getProps(sport, g)) || [];
           const books = [...g.bookmakers, ...extra];
-          stats.fichas = (stats.fichas || 0) + (await sendFicha(g, ctx, books, selectCandidates(g, ctx, books, stats, [], [])));
+          stats.fichas = (stats.fichas || 0) + (await sendFicha(g, ctx, books, selectCandidates(g, ctx, books, stats, [], []), lineup));
           continue;
         }
         candidates.push(...selectCandidates(g, ctx, g.bookmakers, stats, pool, stylePool));
