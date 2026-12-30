@@ -63,10 +63,11 @@ const TZ = env.TZ_NAME || "America/Mexico_City";
 const SPORTS = ["basketball_nba", "americanfootball_nfl"];
 const BASE_MARKETS = ["h2h", "spreads"];
 const PROP_MARKETS = {
-  basketball_nba: ["player_points", "player_rebounds", "player_assists"],
+  basketball_nba: ["player_points", "player_rebounds", "player_assists", "player_points_rebounds_assists"],
   americanfootball_nfl: ["player_pass_yds", "player_rush_yds", "player_reception_yds"],
 };
 const UNIT_LABEL = {
+  player_points_rebounds_assists: "pts+reb+ast",
   player_points: "pts",
   player_rebounds: "reb",
   player_assists: "ast",
