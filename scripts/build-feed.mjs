@@ -218,7 +218,7 @@ async function pool(list, size, fn) {
 }
 
 async function statsOf(leagueSlug, id) {
-  if (matchStats[id]?.v === 2) return matchStats[id];
+  if (matchStats[id]?.v === 3) return matchStats[id];
   try {
     const data = await getJson(`${BASE}/soccer/${leagueSlug}/summary?event=${id}`, 2);
     const sum = (name) => {
@@ -241,7 +241,14 @@ async function statsOf(leagueSlug, id) {
       }
     }
     delete matchStats[id];
-    matchStats[id] = { v: 2, corners, fouls, sot: sum("shotsOnTarget"), cards: yellow === null ? null : yellow + (red ?? 0), players };
+    // Lo de cada equipo por separado, para saber qué genera y qué permite
+    const teams = {};
+    for (const t of data.boxscore?.teams || []) {
+      const one = (name) => { const v = (t.statistics || []).find((s) => s.name === name)?.displayValue; return v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : null; };
+      const y = one("yellowCards");
+      teams[String(t.team?.id)] = { corners: one("wonCorners"), fouls: one("foulsCommitted"), sot: one("shotsOnTarget"), cards: y === null ? null : y + (one("redCards") ?? 0) };
+    }
+    matchStats[id] = { v: 3, teams, corners, fouls, sot: sum("shotsOnTarget"), cards: yellow === null ? null : yellow + (red ?? 0), players };
     return matchStats[id];
   } catch (e) {
     console.error(`Estadísticas ${id}: ${e.message}`);
@@ -344,7 +351,7 @@ async function enrichSoccer(sport, g, item, schedules) {
     const starts = new Map();
     let counted = 0;
     item.recent[side] = await pool(played.slice(0, 5), 3, async (e) => {
-      const { players, v: _version, ...stats } = (await statsOf(e.slug, e.id)) || {};
+      const { players, teams: _teams, v: _version, ...stats } = (await statsOf(e.slug, e.id)) || {};
       const mine = Object.entries(players?.[id] || {});
       if (mine.length) counted++;
       for (const [name, v] of mine) {
@@ -352,6 +359,14 @@ async function enrichSoccer(sport, g, item, schedules) {
         if (v[2]) starts.set(name, (starts.get(name) || 0) + 1);
       }
       return { date: e.date.slice(0, 10), league: e.league, slug: e.slug, home: e.home, rival: e.rival, gf: e.gf, ga: e.ga, ...stats };
+    });
+    // El local en casa y el visitante fuera: últimos 5 en esa condición, separando lo propio y lo del rival
+    item.venue[side] = await pool(played.filter((e) => e.home === (side === "home")).slice(0, 5), 3, async (e) => {
+      const st = await statsOf(e.slug, e.id);
+      const own = st?.teams?.[id];
+      const rival = st && Object.entries(st.teams || {}).find(([k]) => k !== id)?.[1];
+      const pair = (k) => (Number.isFinite(own?.[k]) && Number.isFinite(rival?.[k]) ? [own[k], rival[k]] : null);
+      return { goals: [e.gf, e.ga], corners: pair("corners"), cards: pair("cards"), fouls: pair("fouls"), sot: pair("sot") };
     });
     // Titulares habituales: abrieron al menos 3 de los últimos 5 partidos
     if (counted >= 4) item.regulars[side] = [...starts].filter(([, n]) => n >= 3).map(([name, n]) => ({ name, starts: n, of: counted }));
@@ -388,6 +403,7 @@ async function buildSoccer(sport) {
       next: {},
       h2h: [],
       regulars: {},
+      venue: {},
       absences: {},
       espnId: String(g.id),
       teamCheck: {},
@@ -502,7 +518,7 @@ for (const sport of SPORTS) {
 if (errors.length === SPORTS.length || (expected > 0 && items.length === 0)) process.exit(1);
 
 // Solo se conservan los partidos más recientes para que el archivo no crezca sin límite
-matchStats = Object.fromEntries(Object.entries(matchStats).slice(-400));
+matchStats = Object.fromEntries(Object.entries(matchStats).slice(-600));
 await mkdir(dirname(OUT), { recursive: true });
 await writeFile(OUT, JSON.stringify({ generatedAt: new Date().toISOString(), source: "ESPN", errors, items, matchStats }));
 console.log(`Escrito ${OUT} con ${items.length} partidos`);

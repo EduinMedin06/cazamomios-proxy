@@ -300,6 +300,42 @@ function soccerHits(ctx, c, game) {
   return results.length ? { hits: results.filter(Boolean).length, total: results.length } : null;
 }
 
+// Lo que se espera de un dato: promedio entre lo que genera un equipo y lo que permite el otro,
+// con el local en casa y el visitante fuera. null = menos de 4 partidos con ese dato
+function expected(ctx, field) {
+  const list = (side) => (ctx?.venue?.[side] || []).map((m) => m[field]).filter(Array.isArray);
+  const [h, a] = [list("home"), list("away")];
+  if (h.length < 4 || a.length < 4) return null;
+  const mean = (l, i) => l.reduce((x, v) => x + v[i], 0) / l.length;
+  return { home: (mean(h, 0) + mean(a, 1)) / 2, away: (mean(a, 0) + mean(h, 1)) / 2, games: [...h, ...a] };
+}
+
+// ¿El historial apunta a lo mismo que los momios? true / false / null (sin datos suficientes)
+function supported(ctx, c, game) {
+  if (c.marketKey === "h2h" || c.marketKey === "double_chance") {
+    const e = expected(ctx, "goals");
+    if (!e) return null;
+    const side = c.name.startsWith(game.home_team) ? "home" : "away";
+    const diff = side === "home" ? e.home - e.away : e.away - e.home;
+    return c.marketKey === "h2h" ? diff > 0.25 : diff > -0.1;
+  }
+  const field = c.marketKey === "both_teams_to_score" ? "goals" : SOCCER_TOTAL[c.marketKey]?.[0];
+  const e = expected(ctx, field);
+  if (!e) return null;
+  if (c.marketKey === "both_teams_to_score") {
+    const rate = e.games.filter((g) => (g[0] > 0 && g[1] > 0) === (c.name === "Yes")).length / e.games.length;
+    return rate >= 0.55 && (c.name === "Yes" ? Math.min(e.home, e.away) >= 1 : Math.min(e.home, e.away) < 1.2);
+  }
+  let total = e.home + e.away;
+  if (field === "cards" && ctx.referee?.matches >= 5) {
+    // El árbitro pesa igual que los equipos, y su promedio también debe apuntar al mismo lado
+    if ((ctx.referee.cards > c.point) !== (c.name === "Over")) return false;
+    total = (total + ctx.referee.cards) / 2;
+  }
+  const rate = e.games.filter((g) => (g[0] + g[1] > c.point) === (c.name === "Over")).length / e.games.length;
+  return rate >= 0.55 && (total > c.point) === (c.name === "Over");
+}
+
 function evaluateSoccer(game, ctx, c) {
   const reasons = [];
   let blocked = null;
@@ -310,6 +346,7 @@ function evaluateSoccer(game, ctx, c) {
   if (["h2h"].includes(c.marketKey) && !side) blocked ||= "equipo no identificado";
   if (STRICT_VERIFIED && !isFresh(ctx)) blocked ||= "sin reporte fresco";
 
+  if (supported(ctx, c, game) !== true) blocked ||= "historial y momios no coinciden";
   const h = soccerHits(ctx, c, game);
   const needsHistory = c.marketKey !== "h2h" && c.marketKey !== "double_chance";
   const enough = needsHistory ? 6 : 4;
@@ -1014,6 +1051,33 @@ async function sendAlerts(candidates) {
   return count;
 }
 
+/* ---------- Árbitro (PropLine) ---------- */
+
+const refCache = new Map();
+async function getReferee(sport, game) {
+  if (!PROPLINE_API_KEY) return null;
+  try {
+    const list = await cached(refCache, sport, 180, async () => {
+      if (state.propline >= PROPLINE_DAILY_BUDGET) throw new Error("presupuesto diario agotado");
+      state.propline++;
+      const r = await fetch(`${PROPLINE_BASE}/sports/${PROPLINE_SPORT[sport]}/referees?apiKey=${PROPLINE_API_KEY}`, { signal: AbortSignal.timeout(20000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return (await r.json()).referees || [];
+    });
+    const start = Date.parse(game.commence_time);
+    const ref = list.find((x) => {
+      const n = x.next_match;
+      if (!n) return false;
+      if (String(n.event_id) === String(game.providerId)) return true;
+      return Math.abs(Date.parse(n.commence_time) - start) < 6 * 3600e3 && clubName(n.home_team) === clubName(game.home_team) && clubName(n.away_team) === clubName(game.away_team);
+    });
+    return ref && Number.isFinite(Number(ref.cards_per_match)) ? { name: ref.referee, matches: Number(ref.matches), cards: Number(ref.cards_per_match) } : null;
+  } catch (e) {
+    console.error(`Árbitro: ${e.message}`);
+    return null;
+  }
+}
+
 /* ---------- Ficha de futbol: un mensaje por partido con todos los apartados ---------- */
 
 const FICHA = [
@@ -1032,12 +1096,14 @@ function fichaPick(list, key, ctx, game) {
     const fav = list.filter((c) => c.marketKey === "h2h").sort((a, b) => b.pMed - a.pMed)[0];
     if (!fav) return undefined;
     const safe = list.find((c) => c.marketKey === "double_chance" && c.name === `${fav.name} o empate`);
-    const pick = fav.pMed >= 0.6 || !safe ? fav : safe;
+    const pick = (fav.pMed >= 0.6 && supported(ctx, fav, game)) || !safe ? fav : safe;
+    if (supported(ctx, pick, game) !== true) return undefined;
     return { ...pick, hist: soccerHits(ctx, pick, game) };
   }
   const options = list.filter((c) => c.marketKey === key).map((c) => ({ ...c, hist: soccerHits(ctx, c, game) }));
   return options
     .filter((c) => c.pMed >= 0.52 && c.pMed <= 0.78 && !(key === "totals" && c.point < 1))
+    .filter((c) => supported(ctx, c, game) === true)
     .filter((c) => !c.hist || c.hist.total < 6 || c.hist.hits / c.hist.total >= 0.4)
     .sort((a, b) => Math.abs(a.pMed - 0.63) - Math.abs(b.pMed - 0.63))[0];
 }
@@ -1172,7 +1238,8 @@ async function sendFicha(game, ctx, books, passed, lineup) {
     rows.push(`${title}: <b>${esc(fichaName(c))}</b> · ${(c.pMed * 100).toFixed(0)}% · mínimo ${fmtOdds(toAmerican(1 / c.pMed))}${c.hist ? ` · recientes ${c.hist.hits}/${c.hist.total}` : ""}`);
   }
   const shots = playerShots(books, ctx, lineup);
-  if (rows.length + (shots.length ? 1 : 0) < 2) return 0; // aún hay pocos momios: se intenta en el siguiente ciclo
+  // Con pocos mercados publicados se espera al siguiente ciclo; con mercados y sin respaldo, se dice
+  if (new Set(all.map((c) => c.marketKey)).size < 2) return 0;
   if (!shots.length) missing.push("Tiros por jugador");
 
   // El monto solo se da en la definitiva, ya con la alineación confirmada
@@ -1184,7 +1251,7 @@ async function sendFicha(game, ctx, books, passed, lineup) {
     (star
       ? `⭐ <b>${esc(pickLabel(star))}</b>\nMínimo ${fmtOdds(toAmerican((1 + star.minEdge / 100) / star.pMed))}${canStake ? ` · <b>$${(0.5 * UNIT).toFixed(0)}</b>` : lineup ? " · tope diario alcanzado, no la metas" : ""}\n\n`
       : `Sin ⭐ en este partido\n\n`) +
-    `${briefRows.join("\n")}\n` +
+    `${briefRows.length ? briefRows.join("\n") : "Nada con buen respaldo: mejor déjalo pasar"}\n` +
     (shots.length ? `\n👤 <b>Tiros por jugador</b>\n${shots.map((s) => `${esc(s.player)}: <b>${s.n}+ ${s.kind ? "al arco" : "tiros"}</b>`).join("\n")}\n` : "");
   const head =
     `<b>⚽ FICHA ${lineup ? "DEFINITIVA ✅" : "PREVIA"} · ${LEAGUE_NAME[ctx.sport]}</b>\n<b>${esc(game.away_team)} @ ${esc(game.home_team)}</b> (${esc(when)})\n\n` +
@@ -1584,7 +1651,7 @@ async function scanLoop() {
         .sort((a, b) => Date.parse(a.commence_time) - Date.parse(b.commence_time));
 
       for (const g of open) {
-        const ctx = findContext(g, items);
+        let ctx = findContext(g, items);
         if (STRICT_VERIFIED && (!ctx || !isFresh(ctx))) continue;
         if (isSoccer(sport)) {
           stats.games++;
@@ -1593,6 +1660,8 @@ async function scanLoop() {
           const lineup = left <= LINEUP_MIN * 60000 ? await getLineup(ctx) : null;
           if (lineup) stats.lineups = (stats.lineups || 0) + 1;
           if (!lineup && (!SOCCER_PREVIEW || state.sent.has(`ficha|${g.id}`))) continue;
+          ctx = { ...ctx, referee: await getReferee(sport, g) };
+          if (ctx.referee) stats.arbitros = (stats.arbitros || 0) + 1;
           const extra = (await getProps(sport, g)) || [];
           const books = [...g.bookmakers, ...extra];
           stats.fichas = (stats.fichas || 0) + (await sendFicha(g, ctx, books, selectCandidates(g, ctx, books, stats, [], []), lineup));
