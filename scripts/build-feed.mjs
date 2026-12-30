@@ -125,11 +125,24 @@ async function standings(path) {
   }
 }
 
+// Triples anotados por juego (solo NBA). Informativo: si falla, se omite.
+async function threes(path, teamId) {
+  if (!path.startsWith("basketball")) return null;
+  try {
+    const data = await getJson(`${BASE}/${path}/teams/${teamId}/statistics`);
+    const all = (data.results?.stats?.categories || []).flatMap((c) => c.stats || []);
+    return all.find((x) => x.name === "avgThreePointFieldGoalsMade")?.value ?? null;
+  } catch (e) {
+    console.error(`Triples no disponibles (${teamId}): ${e.message}`);
+    return null;
+  }
+}
+
 async function roster(path, teamId) {
   const data = await getJson(`${BASE}/${path}/teams/${teamId}/roster`);
   // NBA devuelve lista plana; NFL la agrupa en { items: [] }
   const flat = (data.athletes || []).flatMap((a) => (Array.isArray(a.items) ? a.items : [a]));
-  const names = flat.map((a) => a.displayName || a.fullName).filter(Boolean);
+  const names = flat.map((a) => ({ name: a.displayName || a.fullName, id: a.id })).filter((a) => a.name);
   if (!names.length) throw new Error(`roster vacío del equipo ${teamId}`);
   return names;
 }
@@ -194,7 +207,7 @@ async function buildSport(sport) {
 
   const cache = new Map();
   const teamData = (id) => {
-    if (!cache.has(id)) cache.set(id, Promise.all([roster(sport.path, id), starters(sport.path, id)]));
+    if (!cache.has(id)) cache.set(id, Promise.all([roster(sport.path, id), starters(sport.path, id), threes(sport.path, id)]));
     return cache.get(id);
   };
 
@@ -219,15 +232,16 @@ async function buildSport(sport) {
         const id = g[side].id;
         item.standings[side] = { record: g.records[side], ...table.get(String(id)) };
         item.leaders[side] = g.leaders[side];
-        const [names, starterMap] = await teamData(id);
+        const [names, starterMap, teamThrees] = await teamData(id);
+        item.standings[side].threes = teamThrees;
         const injured = injuries.get(String(id)) || [];
         item.injuriesBySide[side] = injured.map((i) => `${i.name} (${i.pos || "?"}, ${i.status})`);
         item.teamCheck[side] = teamCheck(sport.key, injured, starterMap);
         const rest = restDays(history, id, g.date);
         if (rest === null) item.restKnown = false;
         item.restBySide[side] = rest ?? 0;
-        for (const n of names) item.players[norm(n)] = { side, status: null };
-        for (const i of injured) item.players[norm(i.name)] = { side, status: i.status };
+        for (const n of names) item.players[norm(n.name)] = { side, status: null, id: n.id };
+        for (const i of injured) item.players[norm(i.name)] = { ...item.players[norm(i.name)], side, status: i.status };
       }
       // Semanas finales de temporada regular NFL: posibles titulares en descanso
       const d = new Date(g.date);

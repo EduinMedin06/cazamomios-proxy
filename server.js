@@ -31,6 +31,7 @@ const BOOKS = new Set(
     .split(",").map((b) => b.trim().toLowerCase())
 );
 
+const ESPN_WEB_BASE = env.ESPN_WEB_BASE || "https://site.web.api.espn.com/apis/common/v3/sports";
 const POLL_SECONDS = num("POLL_SECONDS", 600);
 const BANKROLL = num("BANKROLL_MXN", 600);
 const UNIT = num("UNIT_MXN", 100);
@@ -414,7 +415,8 @@ function matchupText(c) {
         return `${l.stat}: ${l.name} ${l.value || ""}${status ? ` ⚠️${status}` : ""}`;
       });
       return (
-        `${esc(team)}: anota ${num1(t.scored)} (#${t.offRank ?? "?"}), permite ${num1(t.allowed)} (#${t.defRank ?? "?"} defensa)\n` +
+        `${esc(team)}: anota ${num1(t.scored)} (#${t.offRank ?? "?"}), permite ${num1(t.allowed)} (#${t.defRank ?? "?"} defensa)` +
+        `${Number.isFinite(t.threes) ? `, ${t.threes.toFixed(1)} triples` : ""}\n` +
         (stars.length ? `  ${esc(stars.join(" · "))}\n` : "")
       );
     })
@@ -482,6 +484,7 @@ async function sendAlerts(candidates) {
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
         `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b> | Score: ${c.score}\n` +
         `Tómala solo si tu casa paga <b>${fmtOdds(minAccept)}</b> o mejor, con la misma línea\n` +
+        (await formText(c)) +
         standingsText(c) +
         matchupText(c) +
         `Revisión: ${esc(c.reasons.join(" · "))}\n` +
@@ -516,6 +519,7 @@ async function sendFallback(pool) {
       `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
       `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
       (c.edgePct <= 0 ? `Sin ventaja: el momio paga lo justo o menos\n` : "") +
+      (await formText(c)) +
       standingsText(c) +
       matchupText(c) +
       `Revisión: ${esc(c.reasons.join(" · "))}\n` +
@@ -527,6 +531,61 @@ async function sendFallback(pool) {
   state.sent.set(`game|${c.game.id}`, Date.now());
   state.lastAlertAt = new Date().toISOString();
   return 1;
+}
+
+/* ---------- Últimos 5 juegos (ESPN) ---------- */
+
+const STAT_NAMES = {
+  player_points: ["points"],
+  player_rebounds: ["totalRebounds"],
+  player_assists: ["assists"],
+  player_points_rebounds_assists: ["points", "totalRebounds", "assists"],
+  player_pass_yds: ["passingYards"],
+  player_rush_yds: ["rushingYards"],
+  player_reception_yds: ["receivingYards"],
+};
+const gamelogCache = new Map();
+
+async function lastFive(c) {
+  const id = c.ctx?.players?.[norm(c.description)]?.id;
+  const wanted = STAT_NAMES[c.marketKey];
+  if (!id || !wanted) return null;
+  const path = c.ctx.sport === "basketball_nba" ? "basketball/nba" : "football/nfl";
+  try {
+    let data = gamelogCache.get(`${path}/${id}`);
+    if (!data || Date.now() - data.at > 3 * 3600e3) {
+      const r = await fetch(`${ESPN_WEB_BASE}/${path}/athletes/${id}/gamelog`, { signal: AbortSignal.timeout(15000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      data = { at: Date.now(), json: await r.json() };
+      gamelogCache.set(`${path}/${id}`, data);
+    }
+    const g = data.json;
+    const cols = wanted.map((n) => (g.names || []).indexOf(n));
+    if (cols.includes(-1)) return null;
+    const games = (g.seasonTypes || [])
+      .filter((s) => !/preseason/i.test(s.displayName || ""))
+      .flatMap((s) => (s.categories || []).flatMap((cat) => cat.events || []))
+      .map((e) => ({
+        date: Date.parse(g.events?.[e.eventId]?.gameDate),
+        value: cols.reduce((sum, i) => sum + Number(e.stats?.[i]), 0),
+      }))
+      .filter((x) => Number.isFinite(x.date) && Number.isFinite(x.value))
+      .sort((a, b) => b.date - a.date)
+      .slice(0, 5);
+    if (!games.length) return null;
+    const hits = games.filter((x) => (c.name === "Over" ? x.value > c.point : x.value < c.point)).length;
+    return { hits, total: games.length, values: games.map((x) => x.value) };
+  } catch (e) {
+    console.error(`Gamelog ${c.description}: ${e.message}`);
+    return null;
+  }
+}
+
+async function formText(c, form) {
+  if (!c.isProp) return "";
+  const f = form === undefined ? await lastFive(c) : form;
+  if (!f) return "Últimos juegos: sin datos\n";
+  return `Últimos ${f.total}: cumplió ${f.hits} (${f.values.join(", ")}; el más reciente primero)\n`;
 }
 
 // Over de un jugador NBA cuyo equipo tiene titulares fuera
@@ -542,6 +601,8 @@ async function sendStyle(stylePool) {
     if (state.styleCount >= STYLE_MAX_PER_DAY || state.units + STYLE_UNITS > DAILY_MAX_UNITS) break;
     if (Date.parse(c.game.commence_time) - Date.now() < MIN_LEAD_MIN * 60000) continue;
     if (Date.now() - (state.sent.get(`game|${c.game.id}`) || 0) < COOLDOWN_MIN * 60000) continue;
+    const form = await lastFive(c);
+    if (form && form.hits * 5 < form.total * 3) continue;
     const res = await sendTelegram(
       `<b>CazaMomios ESTILO REFERENCIA (Over de jugador)</b>\n` +
         `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b>\n` +
@@ -549,6 +610,7 @@ async function sendStyle(stylePool) {
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
         `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
         `⚠️ Puede perder: se parece a tus aciertos, no garantiza nada\n` +
+        (await formText(c, form)) +
         matchupText(c) +
         `Revisión: ${esc(c.reasons.join(" · "))}\n` +
         `Stake: <b>${STYLE_UNITS}u ($${(STYLE_UNITS * UNIT).toFixed(0)} MXN)</b>`
