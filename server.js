@@ -1193,7 +1193,8 @@ async function getReferee(sport, game) {
       if (String(n.event_id) === String(game.providerId)) return true;
       return Math.abs(Date.parse(n.commence_time) - start) < 6 * 3600e3 && clubName(n.home_team) === clubName(game.home_team) && clubName(n.away_team) === clubName(game.away_team);
     });
-    return ref && Number.isFinite(Number(ref.cards_per_match)) ? { name: ref.referee, matches: Number(ref.matches), cards: Number(ref.cards_per_match) } : null;
+    return ref && Number.isFinite(Number(ref.cards_per_match)) ? { name: ref.referee, matches: Number(ref.matches), cards: Number.isFinite(Number(ref.yellow_cards_per_match ?? NaN)) && Number.isFinite(Number(ref.red_cards_per_match ?? NaN))
+      ? Number(ref.yellow_cards_per_match) + 2 * Number(ref.red_cards_per_match) : Number(ref.cards_per_match) } : null; // la roja vale 2, como en las casas
   } catch (e) {
     console.error(`Árbitro: ${e.message}`);
     return null;

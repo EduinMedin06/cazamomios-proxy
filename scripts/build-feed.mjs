@@ -219,8 +219,34 @@ async function pool(list, size, fn) {
   return out;
 }
 
+// Tarjetas como las cuentan las casas (Draftea, Caliente, bet365): amarilla 1, roja directa 2, doble amarilla 3.
+// Por jugador: 1 si tuvo amarilla + 2 si fue expulsado. Sin la lista de jugadas se aproxima con amarillas + 2 x rojas.
+const cardTypes = {};
+function houseCards(data) {
+  const events = (data.keyEvents || []).filter((e) => /card/i.test(e.type?.text || e.type?.type || ""));
+  const out = {};
+  for (const t of data.boxscore?.teams || []) {
+    const id = String(t.team?.id);
+    const one = (name) => { const v = (t.statistics || []).find((s) => s.name === name)?.displayValue; return v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : null; };
+    const [y, r] = [one("yellowCards"), one("redCards")];
+    if (y === null) { out[id] = null; continue; }
+    const players = new Map();
+    for (const e of events.filter((x) => String(x.team?.id) === id)) {
+      const label = e.type?.text || e.type?.type;
+      cardTypes[label] = (cardTypes[label] || 0) + 1;
+      const who = e.participants?.[0]?.athlete?.id ?? e.participants?.[0]?.athlete?.displayName ?? e.id;
+      const p = players.get(who) || { yellow: 0, red: 0 };
+      if (/red/i.test(label)) { p.red = 1; if (/yellow|second/i.test(label)) p.yellow = 1; } else { if (p.yellow) p.red = 1; p.yellow = 1; }
+      players.set(who, p);
+    }
+    const listed = [...players.values()].reduce((a, p) => a + p.yellow + 2 * p.red, 0);
+    out[id] = Math.max(listed, y + 2 * (r ?? 0));
+  }
+  return out;
+}
+
 async function statsOf(leagueSlug, id) {
-  if (matchStats[id]?.v === 3) return matchStats[id];
+  if (matchStats[id]?.v === 4) return matchStats[id];
   try {
     const data = await getJson(`${BASE}/soccer/${leagueSlug}/summary?event=${id}`, 2);
     const sum = (name) => {
@@ -228,6 +254,9 @@ async function statsOf(leagueSlug, id) {
       return values.length === 2 && values.every((v) => v !== undefined && v !== "" && Number.isFinite(Number(v)))
         ? values.reduce((a, v) => a + Number(v), 0) : null;
     };
+    const byTeam = houseCards(data);
+    const cardList = Object.values(byTeam);
+    const cardTotal = cardList.length === 2 && cardList.every((v) => v !== null) ? cardList[0] + cardList[1] : null;
     const [corners, fouls, yellow, red] = ["wonCorners", "foulsCommitted", "yellowCards", "redCards"].map(sum);
     if (corners === null && yellow === null) return null;
     // Solo quienes sí jugaron: [tiros, tiros al arco, 1 si fue titular]
@@ -247,10 +276,9 @@ async function statsOf(leagueSlug, id) {
     const teams = {};
     for (const t of data.boxscore?.teams || []) {
       const one = (name) => { const v = (t.statistics || []).find((s) => s.name === name)?.displayValue; return v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : null; };
-      const y = one("yellowCards");
-      teams[String(t.team?.id)] = { corners: one("wonCorners"), fouls: one("foulsCommitted"), sot: one("shotsOnTarget"), cards: y === null ? null : y + (one("redCards") ?? 0) };
+      teams[String(t.team?.id)] = { corners: one("wonCorners"), fouls: one("foulsCommitted"), sot: one("shotsOnTarget"), cards: byTeam[String(t.team?.id)] ?? null };
     }
-    matchStats[id] = { v: 3, teams, corners, fouls, sot: sum("shotsOnTarget"), cards: yellow === null ? null : yellow + (red ?? 0), players };
+    matchStats[id] = { v: 4, teams, corners, fouls, sot: sum("shotsOnTarget"), cards: cardTotal, raw: [yellow, red], players };
     return matchStats[id];
   } catch (e) {
     console.error(`Estadísticas ${id}: ${e.message}`);
@@ -353,7 +381,7 @@ async function enrichSoccer(sport, g, item, schedules) {
     const starts = new Map();
     let counted = 0;
     item.recent[side] = await pool(played.slice(0, 5), 3, async (e) => {
-      const { players, teams: _teams, v: _version, ...stats } = (await statsOf(e.slug, e.id)) || {};
+      const { players, teams: _teams, v: _version, raw: _raw, ...stats } = (await statsOf(e.slug, e.id)) || {};
       const mine = Object.entries(players?.[id] || {});
       if (mine.length) counted++;
       for (const [name, v] of mine) {
@@ -538,4 +566,5 @@ if (errors.length === SPORTS.length || (expected > 0 && items.length === 0)) pro
 matchStats = Object.fromEntries(Object.entries(matchStats).slice(-600));
 await mkdir(dirname(OUT), { recursive: true });
 await writeFile(OUT, JSON.stringify({ generatedAt: new Date().toISOString(), source: "ESPN", errors, items, results, matchStats }));
+console.log(`Tipos de tarjeta: ${JSON.stringify(cardTypes)}`);
 console.log(`Escrito ${OUT} con ${items.length} partidos`);
