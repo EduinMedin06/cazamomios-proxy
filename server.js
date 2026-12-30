@@ -22,7 +22,10 @@ const TG_BASE = env.TG_API_BASE || "https://api.telegram.org";
 
 const PROPLINE_API_KEY = env.PROPLINE_API_KEY || "";
 const PROPLINE_BASE = env.PROPLINE_API_BASE || "https://api.prop-line.com/v1";
-const PROPLINE_SPORT = { basketball_nba: "basketball_nba", americanfootball_nfl: "football_nfl" };
+const PROPLINE_SPORT = { basketball_nba: "basketball_nba", americanfootball_nfl: "football_nfl",
+  soccer_epl: "soccer_epl", soccer_la_liga: "soccer_la_liga", soccer_uefa_champions_league: "soccer_uefa_champions_league" };
+const LEAGUE_NAME = { soccer_epl: "Premier League", soccer_la_liga: "LaLiga", soccer_uefa_champions_league: "Champions League" };
+const isSoccer = (sport) => String(sport || "").startsWith("soccer_");
 const PROPLINE_INTERVAL_MIN = num("PROPLINE_INTERVAL_MIN", 20);
 const PROPLINE_DAILY_BUDGET = num("PROPLINE_DAILY_BUDGET", 800); // el plan gratis anuncia 1000/día
 // Solo casas de apuestas: las apps DFS y los exchanges distorsionan el consenso
@@ -81,7 +84,7 @@ const DAILY_CREDIT_BUDGET = num("DAILY_CREDIT_BUDGET", 16); // ~500/mes
 const QUOTA_RESERVE = num("QUOTA_RESERVE", 20);
 const TZ = env.TZ_NAME || "America/Mexico_City";
 
-const SPORTS = ["basketball_nba", "americanfootball_nfl"];
+const SPORTS = ["basketball_nba", "americanfootball_nfl", ...(env.ENABLE_SOCCER === "false" ? [] : Object.keys(LEAGUE_NAME))];
 const BASE_MARKETS = ["h2h", "spreads"];
 const PROP_MARKETS = {
   basketball_nba: ["player_points", "player_rebounds", "player_assists", "player_points_rebounds_assists"],
@@ -300,7 +303,8 @@ function evaluatePick(game, ctx, c) {
       reasons.push(`Descanso ${ctx.restBySide[side]}d vs ${ctx.restBySide[opp]}d`);
     }
     const list = ctx.injuriesBySide?.[side] || [];
-    reasons.push(list.length ? `Reporte propio: ${list.slice(0, 3).join(", ")}${list.length > 3 ? "…" : ""}` : "Sin bajas propias reportadas");
+    if (ctx.injuriesKnown === false) reasons.push("⚠️ Lesiones sin verificar: ESPN no las publica. Revisa la alineación");
+    else reasons.push(list.length ? `Reporte propio: ${list.slice(0, 3).join(", ")}${list.length > 3 ? "…" : ""}` : "Sin bajas propias reportadas");
     reasons.push(`Parte hace ${ageMinutes(ctx)}m`);
   }
 
@@ -326,7 +330,8 @@ function evaluatePick(game, ctx, c) {
 }
 
 // Probabilidad de consenso SIN VIG: se quita la comisión de cada casa y se toma la mediana.
-function buildCandidates(bookmakers = []) {
+// En futbol el ganador tiene 3 resultados: sin el empate la probabilidad saldría inflada.
+function buildCandidates(bookmakers = [], soccer = false) {
   const groups = new Map();
   for (const bm of bookmakers) {
     for (const m of bm.markets || []) {
@@ -338,10 +343,13 @@ function buildCandidates(bookmakers = []) {
         pairs.get(line).push(o);
       }
       for (const pair of pairs.values()) {
-        if (pair.length !== 2 || pair.some((o) => !o.price)) continue;
+        const ways = soccer && m.key === "h2h" ? 3 : 2;
+        if (pair.length !== ways || pair.some((o) => !o.price)) continue;
+        if (ways === 3 && !pair.some((o) => o.name === "Draw")) continue;
         const implied = pair.map((o) => 1 / toDecimal(o.price));
-        const total = implied[0] + implied[1];
+        const total = implied.reduce((a, b) => a + b, 0);
         pair.forEach((o, i) => {
+          if (ways === 3 && o.name === "Draw") return; // solo se recomiendan equipos
           const key = `${m.key}|${o.name}|${o.description || ""}|${o.point ?? ""}`;
           if (!groups.has(key)) {
             groups.set(key, {
@@ -373,7 +381,7 @@ function buildCandidates(bookmakers = []) {
 
 function selectCandidates(game, ctx, bookmakers, stats, pool, stylePool) {
   const out = [];
-  const priced = buildCandidates(bookmakers);
+  const priced = buildCandidates(bookmakers, isSoccer(ctx?.sport));
   stats.priced += priced.length;
   for (const c of priced) {
     if (c.isProp && c.name === "Over" && c.edgePct >= 0 && c.best.price >= STYLE_MIN_ODDS && c.best.price <= STYLE_MAX_ODDS) {
@@ -467,6 +475,7 @@ function matchupText(c) {
 const minText = (american) => `👉 Tómala solo si tu casa paga <b>${fmtOdds(american)}</b> o mejor, con la misma línea\n`;
 
 function pickLabel(c) {
+  if (c.marketKey === "h2h" && isSoccer(c.ctx?.sport)) return `Derecha ${LEAGUE_NAME[c.ctx.sport]}: gana ${c.name} en 90 min (si empatan, pierde)`;
   if (c.marketKey === "h2h") return `Derecha Ganador: ${c.name}`;
   if (c.marketKey === "spreads") return `Derecha Spread: ${c.name} ${fmtOdds(c.point)}`;
   return `Derecha Prop: ${c.description} ${c.name} ${c.point} ${UNIT_LABEL[c.marketKey] || c.marketKey}`;
@@ -700,7 +709,7 @@ function lectorPrice(ev, c) {
 
 // Nunca detiene una alerta: si algo falla, solo avisa que falta el dato
 async function calienteText(c, minDecimal, retried = false) {
-  if (!ODDSPAPI_KEY && !useLector()) return "";
+  if (isSoccer(sportOf(c)) || (!ODDSPAPI_KEY && !useLector())) return "";
   if (c.isProp && !useLector()) return "Caliente: compara el momio a mano (props no incluidos)\n";
   try {
     const price = useLector()
@@ -836,7 +845,9 @@ async function sendAlerts(candidates) {
     const gameKey = `game|${c.game.id}`;
     if (now - (state.sent.get(gameKey) || 0) < COOLDOWN_MIN * 60000) continue;
 
-    const units = Math.min(unitsFor(c.edgePct), DAILY_MAX_UNITS - state.units);
+    // Sin reporte de lesiones se arriesga lo mínimo
+    const wanted = c.ctx?.injuriesKnown === false ? 0.5 : unitsFor(c.edgePct);
+    const units = Math.min(wanted, DAILY_MAX_UNITS - state.units);
     if (units < 0.5) {
       console.log(`Tope diario alcanzado (${state.units}/${DAILY_MAX_UNITS}u): no se envían más`);
       break;
@@ -848,7 +859,7 @@ async function sendAlerts(candidates) {
     }).format(new Date(c.game.commence_time));
 
     const res = await sendTelegram(
-      `<b>CazaMomios ${c.ctx && isFresh(c.ctx) ? "DERECHA VERIFICADA" : "DERECHA SIN VERIFICAR"}</b>\n` +
+      `<b>CazaMomios ${c.ctx?.injuriesKnown === false ? "DERECHA (lesiones sin verificar)" : c.ctx && isFresh(c.ctx) ? "DERECHA VERIFICADA" : "DERECHA SIN VERIFICAR"}</b>\n` +
         `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b> (${esc(when)})\n` +
         `<b>${esc(pickLabel(c))}</b>\n` +
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
@@ -1077,6 +1088,7 @@ const nickname = (s) => teamKey(s).split(" ").pop();
 
 // Pasa las respuestas de PropLine a los nombres del feed y deja solo casas reales
 function cleanBooks(bookmakers, rename) {
+  const fix = typeof rename === "function" ? rename : (o) => rename[nickname(o.name)] || o.name;
   return (bookmakers || [])
     .filter((b) => BOOKS.has(String(b.key).toLowerCase()))
     .map((b) => ({
@@ -1087,11 +1099,39 @@ function cleanBooks(bookmakers, rename) {
           ...o,
           price: Number(o.price),
           point: o.point === undefined || o.point === null ? o.point : Number(o.point),
-          name: rename[nickname(o.name)] || o.name,
+          name: fix(o),
           description: o.description ? o.description.replace(/\s*\([^)]*\)\s*$/, "") : o.description,
         })),
       })),
     }));
+}
+
+const clubName = (s) => norm(s).split(" ").filter((w) => !/^(fc|cf|afc|sc|ac|rc|rcd|cd|ud|sd|club|de|the)$/.test(w)).join(" ");
+
+// Futbol: se empareja por el id de ESPN que manda PropLine ("espn.soccer:363"); "City" o "United" no distinguen equipos
+function soccerFromPropLine(event, items) {
+  const start = Date.parse(event.commence_time);
+  const id = (v) => /^espn\.soccer:(\d+)$/.exec(v || "")?.[1];
+  const [h, a] = [id(event.home_team_id), id(event.away_team_id)];
+  const item = items.find((it) => {
+    if (!it.teamIds || Math.abs(Date.parse(it.commenceTime) - start) >= 12 * 3600e3) return false;
+    if (h && a) return it.teamIds.home === h && it.teamIds.away === a;
+    const [an, hn] = it.event.split(" @ ");
+    return clubName(an) === clubName(event.away_team) && clubName(hn) === clubName(event.home_team);
+  });
+  const [away, home] = item ? item.event.split(" @ ") : [event.away_team, event.home_team];
+  const rename = (o) => {
+    const n = clubName(o.name);
+    if (o.side === "draw" || /^(draw|tie|empate|x)$/.test(n)) return "Draw";
+    if (o.side === "home" || n === clubName(event.home_team) || n === clubName(home)) return home;
+    if (o.side === "away" || n === clubName(event.away_team) || n === clubName(away)) return away;
+    return o.name;
+  };
+  return {
+    id: `pl-${event.id}`, providerId: event.id, provider: "propline",
+    home_team: home, away_team: away, commence_time: event.commence_time,
+    bookmakers: cleanBooks(event.bookmakers, rename), rename,
+  };
 }
 
 function fromPropLine(event, items) {
@@ -1118,15 +1158,16 @@ function fromPropLine(event, items) {
 // PropLine primero; The Odds API queda de respaldo si falla
 async function getGames(sport, items) {
   if (PROPLINE_API_KEY && due(sport, PROPLINE_INTERVAL_MIN)) {
-    const data = await plFetch(`/sports/${PROPLINE_SPORT[sport]}/odds`, BASE_MARKETS, sport);
+    const data = await plFetch(`/sports/${PROPLINE_SPORT[sport]}/odds`, isSoccer(sport) ? ["h2h"] : BASE_MARKETS, sport);
     if (Array.isArray(data)) {
       state.provider = "propline";
       state.lastFetch.set(sport, Date.now());
-      return data.map((e) => fromPropLine(e, items));
+      return data.map((e) => (isSoccer(sport) ? soccerFromPropLine : fromPropLine)(e, items));
     }
   } else if (PROPLINE_API_KEY && Date.now() >= state.plPausedUntil) {
     return null; // todavía no toca consultar
   }
+  if (isSoccer(sport)) return null; // el respaldo tiene pocos créditos: se reserva para NBA y NFL
   if (!ODDS_API_KEY || !due(sport, ODDS_MIN_INTERVAL_MIN)) return null;
   const data = await oddsFetch(`/sports/${sport}/odds`, BASE_MARKETS, sport);
   if (!Array.isArray(data)) return null;
@@ -1203,7 +1244,7 @@ async function scanLoop() {
 
         stats.games++;
         const lead = Date.parse(g.commence_time) - now;
-        if (ENABLE_EVENT_PROPS && lead <= PROPS_WINDOW_HOURS * 3600e3) {
+        if (ENABLE_EVENT_PROPS && PROP_MARKETS[sport] && lead <= PROPS_WINDOW_HOURS * 3600e3) {
           const books = await getProps(sport, g);
           if (books) candidates.push(...selectCandidates(g, ctx, books, stats, pool, stylePool));
         }

@@ -9,6 +9,9 @@ const OUT = process.env.FEED_OUT || "out/feed.json";
 const SPORTS = [
   { key: "basketball_nba", path: "basketball/nba", aheadDays: 2, backDays: 10 },
   { key: "americanfootball_nfl", path: "football/nfl", aheadDays: 8, backDays: 17 },
+  { key: "soccer_epl", path: "soccer/eng.1", aheadDays: 3, soccer: true },
+  { key: "soccer_la_liga", path: "soccer/esp.1", aheadDays: 3, soccer: true },
+  { key: "soccer_uefa_champions_league", path: "soccer/uefa.champions", aheadDays: 3, soccer: true },
 ];
 
 const norm = (s) =>
@@ -106,7 +109,7 @@ async function standings(path) {
           scored: perGame("avgPointsFor", "pointsFor"),
           allowed: perGame("avgPointsAgainst", "pointsAgainst"),
           conference: conf.abbreviation || conf.name,
-          seed: stat("playoffSeed")?.value ?? null,
+          seed: stat("playoffSeed")?.value ?? stat("rank")?.value ?? null,
           status: mark === "e" ? "eliminado" : /^(x|y|z|\*)$/.test(mark) ? "clasificado" : null,
         });
       }
@@ -195,7 +198,49 @@ function teamCheck(sportKey, injured, starterMap) {
   return { blocked: reasons.length > 0, reasons, out: out.map((i) => i.name) };
 }
 
+// Futbol: marca, tabla y goles. Si ESPN no publica lesiones se dice (injuriesKnown: false), no se supone que no hay.
+// El descanso tampoco se calcula: faltarían los juegos de copas nacionales.
+async function buildSoccer(sport) {
+  const now = Date.now();
+  const [table, games, injuries] = await Promise.all([
+    standings(sport.path),
+    scoreboard(sport.path, now - 86400e3, now + sport.aheadDays * 86400e3),
+    leagueInjuries(sport.path).catch(() => null),
+  ]);
+  const pre = games.filter((g) => g.state === "pre" && Date.parse(g.date) > now);
+  const items = pre.map((g) => {
+    const item = {
+      sport: sport.key,
+      event: `${g.away.displayName} @ ${g.home.displayName}`,
+      teamIds: { home: String(g.home.id), away: String(g.away.id) },
+      commenceTime: new Date(g.date).toISOString(),
+      updatedAt: new Date().toISOString(),
+      injuriesKnown: Boolean(injuries),
+      injuriesBySide: { home: [], away: [] },
+      restBySide: { home: 0, away: 0 },
+      restKnown: false,
+      teamCheck: {},
+      standings: {},
+      leaders: {},
+      lateSeason: false,
+      players: {},
+    };
+    for (const side of ["home", "away"]) {
+      const id = String(g[side].id);
+      const injured = injuries?.get(id) || [];
+      item.standings[side] = { record: g.records[side], ...table.get(id) };
+      item.leaders[side] = g.leaders[side];
+      item.injuriesBySide[side] = injured.map((i) => `${i.name} (${i.pos || "?"}, ${i.status})`);
+      item.teamCheck[side] = { blocked: false, reasons: [], out: [] };
+    }
+    return item;
+  });
+  console.log(`${sport.key}: ${items.length} partidos, tabla ${table.size} equipos, lesiones ${injuries ? "sí" : "no disponibles"}`);
+  return { items, expected: pre.length };
+}
+
 async function buildSport(sport) {
+  if (sport.soccer) return buildSoccer(sport);
   const now = Date.now();
   const table = await standings(sport.path);
   const [upcoming, history, injuries] = await Promise.all([
