@@ -54,6 +54,7 @@ const ESPN_WEB_BASE = env.ESPN_WEB_BASE || "https://site.web.api.espn.com/apis/c
 const ESPN_SITE_BASE = env.ESPN_SITE_BASE || "https://site.api.espn.com/apis/site/v2/sports";
 const LINEUP_MIN = num("LINEUP_MIN", 90); // desde cuántos minutos antes se busca la alineación
 const DETAILS = env.DETAILED_ALERTS === "true"; // por defecto: solo los picks, sin explicación
+const FINAL_KEY = "final2"; // cambiar el número reenvía una vez las fichas de partidos que no han empezado
 const SOCCER_PREVIEW = env.SOCCER_PREVIEW === "true"; // por defecto solo se manda la ficha con alineación confirmada
 const SOCCER_INTERVAL_MIN = num("SOCCER_INTERVAL_MIN", 9);
 const POLL_SECONDS = num("POLL_SECONDS", 600);
@@ -1155,7 +1156,8 @@ function edgeText(game, ctx, lineup, all) {
 }
 
 async function sendFicha(game, ctx, books, passed, lineup) {
-  const key = `${lineup ? "final" : "ficha"}|${game.id}`;
+  const key = `${lineup ? FINAL_KEY : "ficha"}|${game.id}`;
+  const resent = Boolean(lineup) && state.sent.has(`final|${game.id}`); // ya se había mandado: no se cuenta el monto otra vez
   if (state.sent.has(key)) return 0;
   const all = buildCandidates(books, true);
   const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1) && c.name !== DC_ANY && !weakened(game, ctx, lineup, c)).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
@@ -1203,7 +1205,7 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   const res = await sendTelegram(!DETAILS ? brief : head.length + context.length < 3900 ? head + context : head);
   if (!res.ok) return 0;
   state.sent.set(key, Date.now());
-  if (canStake) state.units += 0.5;
+  if (canStake && !resent) state.units += 0.5;
   state.lastAlertAt = new Date().toISOString();
   await saveMemory();
   return 1;
@@ -1586,7 +1588,7 @@ async function scanLoop() {
         if (isSoccer(sport)) {
           stats.games++;
           const left = Date.parse(g.commence_time) - now;
-          if (!ctx || left > PROPS_WINDOW_HOURS * 3600e3 || state.sent.has(`final|${g.id}`)) continue;
+          if (!ctx || left > PROPS_WINDOW_HOURS * 3600e3 || state.sent.has(`${FINAL_KEY}|${g.id}`)) continue;
           const lineup = left <= LINEUP_MIN * 60000 ? await getLineup(ctx) : null;
           if (lineup) stats.lineups = (stats.lineups || 0) + 1;
           if (!lineup && (!SOCCER_PREVIEW || state.sent.has(`ficha|${g.id}`))) continue;
