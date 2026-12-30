@@ -50,6 +50,11 @@ const FALLBACK_ENABLED = env.FALLBACK_PICK !== "false";
 const FALLBACK_HOUR = num("FALLBACK_HOUR", 15);
 const FALLBACK_MIN_PROB = num("FALLBACK_MIN_PROB", 0.55);
 const FALLBACK_UNITS = 0.5;
+// Estilo de referencia: Over de jugador con momio cercano a parejo
+const STYLE_MAX_PER_DAY = num("STYLE_MAX_PER_DAY", 2);
+const STYLE_MIN_ODDS = num("STYLE_MIN_ODDS", -135);
+const STYLE_MAX_ODDS = num("STYLE_MAX_ODDS", 130);
+const STYLE_UNITS = 0.5;
 const COOLDOWN_MIN = num("COOLDOWN_MIN", 720);
 const MIN_LEAD_MIN = num("MIN_LEAD_MIN", 10);
 
@@ -85,6 +90,8 @@ const state = {
   provider: null,
   lastOddsCycle: null,
   fallbackDay: "",
+  styleDay: "",
+  styleCount: 0,
   sent: new Map(), // clave -> timestamp
   lastFetch: new Map(), // deporte o evento -> timestamp
   manual: new Map(), // bloqueos manuales opcionales
@@ -313,11 +320,15 @@ function buildCandidates(bookmakers = []) {
     });
 }
 
-function selectCandidates(game, ctx, bookmakers, stats, pool) {
+function selectCandidates(game, ctx, bookmakers, stats, pool, stylePool) {
   const out = [];
   const priced = buildCandidates(bookmakers);
   stats.priced += priced.length;
   for (const c of priced) {
+    if (c.isProp && c.name === "Over" && c.edgePct >= 0 && c.best.price >= STYLE_MIN_ODDS && c.best.price <= STYLE_MAX_ODDS) {
+      const s = evaluatePick(game, ctx, c);
+      if (!s.blocked) stylePool.push({ ...c, game, ctx, score: s.score, reasons: s.reasons });
+    }
     const minEdge = c.isProp ? MIN_EDGE_PROP : MIN_EDGE_BASE;
     const passes = c.edgePct >= minEdge && c.pMed <= MAX_PROB && c.pMed >= MIN_PROB;
     // Para el "mejor disponible" se respetan los mismos bloqueos por lesiones y parte fresco
@@ -483,6 +494,37 @@ async function sendFallback(pool) {
   state.sent.set(`game|${c.game.id}`, Date.now());
   state.lastAlertAt = new Date().toISOString();
   return 1;
+}
+
+async function sendStyle(stylePool) {
+  if (state.styleDay !== state.day) {
+    state.styleDay = state.day;
+    state.styleCount = 0;
+  }
+  let count = 0;
+  for (const c of [...stylePool].sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)) {
+    if (state.styleCount >= STYLE_MAX_PER_DAY || state.units + STYLE_UNITS > DAILY_MAX_UNITS) break;
+    if (Date.parse(c.game.commence_time) - Date.now() < MIN_LEAD_MIN * 60000) continue;
+    if (Date.now() - (state.sent.get(`game|${c.game.id}`) || 0) < COOLDOWN_MIN * 60000) continue;
+    const res = await sendTelegram(
+      `<b>CazaMomios ESTILO REFERENCIA (Over de jugador)</b>\n` +
+        `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b>\n` +
+        `<b>${esc(pickLabel(c))}</b>\n` +
+        `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
+        `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
+        `⚠️ Puede perder: se parece a tus aciertos, no garantiza nada\n` +
+        matchupText(c) +
+        `Revisión: ${esc(c.reasons.join(" · "))}\n` +
+        `Stake: <b>${STYLE_UNITS}u ($${(STYLE_UNITS * UNIT).toFixed(0)} MXN)</b>`
+    );
+    if (!res.ok) continue;
+    state.styleCount++;
+    state.units += STYLE_UNITS;
+    state.sent.set(`game|${c.game.id}`, Date.now());
+    state.lastAlertAt = new Date().toISOString();
+    count++;
+  }
+  return count;
 }
 
 /* ---------- The Odds API (cuidando cuota) ---------- */
@@ -657,6 +699,7 @@ async function scanLoop() {
 
     const candidates = [];
     const pool = [];
+    const stylePool = [];
     for (const sport of SPORTS) {
       // Sin partidos verificables en la ventana = cero llamadas de pago
       const eligible = items.filter((it) => {
@@ -679,13 +722,13 @@ async function scanLoop() {
       for (const g of open) {
         const ctx = findContext(g, items);
         if (STRICT_VERIFIED && (!ctx || !isFresh(ctx))) continue;
-        candidates.push(...selectCandidates(g, ctx, g.bookmakers, stats, pool));
+        candidates.push(...selectCandidates(g, ctx, g.bookmakers, stats, pool, stylePool));
 
         stats.games++;
         const lead = Date.parse(g.commence_time) - now;
         if (ENABLE_EVENT_PROPS && lead <= PROPS_WINDOW_HOURS * 3600e3) {
           const books = await getProps(sport, g);
-          if (books) candidates.push(...selectCandidates(g, ctx, books, stats, pool));
+          if (books) candidates.push(...selectCandidates(g, ctx, books, stats, pool, stylePool));
         }
       }
     }
@@ -694,6 +737,7 @@ async function scanLoop() {
     stats.sent = await sendAlerts(candidates);
     if (!stats.sent) stats.fallbackSent = await sendFallback(pool);
     stats.pool = pool.length;
+    stats.styleSent = await sendStyle(stylePool);
     state.lastCycle = stats;
     if (stats.games) state.lastOddsCycle = { at: new Date().toISOString(), ...stats };
     console.log(`Ciclo: ${JSON.stringify(stats)}`);
