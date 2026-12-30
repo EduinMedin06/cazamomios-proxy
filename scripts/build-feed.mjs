@@ -71,6 +71,8 @@ async function scoreboard(path, fromMs, toMs) {
       leaders: { home: leaders(competitor("home")), away: leaders(competitor("away")) },
       date: ev.date,
       state: ev.status?.type?.state,
+      status: ev.status?.type?.name || "",
+      score: { home: competitor("home")?.score, away: competitor("away")?.score },
       home: side("home"),
       away: side("away"),
     };
@@ -383,10 +385,24 @@ async function buildSoccer(sport) {
   const now = Date.now();
   const [table, games, injuries] = await Promise.all([
     standings(sport.path),
-    scoreboard(sport.path, now - 86400e3, now + sport.aheadDays * 86400e3),
+    scoreboard(sport.path, now - 4 * 86400e3, now + sport.aheadDays * 86400e3),
     leagueInjuries(sport.path).catch(() => null),
   ]);
   const pre = games.filter((g) => g.state === "pre" && Date.parse(g.date) > now);
+  // Resultados de los últimos días, para calificar los picks enviados
+  const done = games.filter((g) => g.state === "post" && Date.parse(g.date) > now - 4 * 86400e3);
+  results.push(...await pool(done, 3, async (g) => {
+    const st = await statsOf(sport.path.split("/")[1], String(g.id));
+    const goal = (v) => (v === undefined || v === null || v === "" || !Number.isFinite(Number(v?.value ?? v)) ? null : Number(v?.value ?? v));
+    const shots = {};
+    for (const team of Object.values(st?.players || {})) for (const [name, v] of Object.entries(team)) shots[norm(name)] = v.slice(0, 2);
+    return {
+      id: String(g.id), event: `${g.away.displayName} @ ${g.home.displayName}`,
+      regular: /FULL_TIME/.test(g.status), // con tiempo extra los datos no son de 90 minutos
+      hg: goal(g.score.home), ag: goal(g.score.away),
+      corners: st?.corners ?? null, cards: st?.cards ?? null, fouls: st?.fouls ?? null, sot: st?.sot ?? null, shots,
+    };
+  }));
   const schedules = new Map();
   const items = await pool(pre, 2, async (g) => {
     const item = {
@@ -500,6 +516,7 @@ async function buildSport(sport) {
 
 await loadPreviousStats();
 await loadFpl();
+const results = [];
 const items = [];
 const errors = [];
 let expected = 0;
@@ -520,5 +537,5 @@ if (errors.length === SPORTS.length || (expected > 0 && items.length === 0)) pro
 // Solo se conservan los partidos más recientes para que el archivo no crezca sin límite
 matchStats = Object.fromEntries(Object.entries(matchStats).slice(-600));
 await mkdir(dirname(OUT), { recursive: true });
-await writeFile(OUT, JSON.stringify({ generatedAt: new Date().toISOString(), source: "ESPN", errors, items, matchStats }));
+await writeFile(OUT, JSON.stringify({ generatedAt: new Date().toISOString(), source: "ESPN", errors, items, results, matchStats }));
 console.log(`Escrito ${OUT} con ${items.length} partidos`);

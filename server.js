@@ -219,7 +219,7 @@ async function loadFeed() {
   const local = await readLocalFeed();
   const best = generatedMs(local) > generatedMs(remote) ? local : remote;
   if (generatedMs(best)) {
-    state.feed = { items: best.items, generatedAt: best.generatedAt, error: null, source: best === local ? "render" : "github" };
+    state.feed = { items: best.items, results: best.results || [], generatedAt: best.generatedAt, error: null, source: best === local ? "render" : "github" };
   } else {
     state.feed = { items: [], generatedAt: null, error: "Sin feed (ni GitHub ni generador local)" };
     fail(state.feed.error);
@@ -924,13 +924,14 @@ function memoryText() {
   const data = {
     day: state.day, units: state.units, credits: state.credits, propline: state.propline, oddspapi: state.oddspapi, lectorUsd: state.lectorUsd,
     fallbackDay: state.fallbackDay, styleDay: state.styleDay, styleCount: state.styleCount,
-    lastAlertAt: state.lastAlertAt, sent,
+    lastAlertAt: state.lastAlertAt, book: book.messageId, sent,
   };
   return `${MEMORY_TAG}\n${JSON.stringify(data)}`;
 }
 
 function mergeMemory(d) {
   const n = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+  if (d.book && !book.messageId) book.messageId = d.book;
   // Nunca se baja un contador: si dos instancias coinciden durante un deploy, gana el mayor
   if (d.day === state.day) {
     state.units = Math.max(state.units, n(d.units));
@@ -971,6 +972,124 @@ async function loadMemory() {
     memory.error = e.message;
     fail(`Memoria: no se pudo leer (${e.message}); no se envían alertas en este ciclo`);
     return false;
+  }
+}
+
+/* ---------- Registro de picks de futbol: aciertos por apartado ---------- */
+
+// Va en un segundo mensaje de Telegram. El fijado guarda su número; al reiniciar se lee reenviándolo un instante.
+const BOOK_TAG = "CazaMomios · registro de picks (no borrar)";
+const book = { loaded: false, messageId: null, saved: "", pending: [], week: {}, all: {}, weekKey: null, error: null };
+const BOOK_LABEL = {
+  X: "⭐ Estrellas", R: "🏆 Resultado", G: "⚽ Goles", B: "🥅 Ambos anotan", C: "🚩 Córners", T: "🟨 Tarjetas",
+  F: "✋ Faltas", S: "🎯 Tiros al arco del partido", P: "👤 Tiros por jugador",
+};
+const BOOK_CODE = { h2h: "R", double_chance: "R", totals: "G", both_teams_to_score: "B", total_corners: "C", total_cards: "T", total_fouls: "F", total_shots_on_target: "S" };
+
+// [apartado, selección, línea, probabilidad en %]
+function bookPick(c, game) {
+  const pct = Math.round(c.pMed * 100);
+  const code = BOOK_CODE[c.marketKey];
+  if (code === "R") return [code, (c.name.startsWith(game.home_team) ? "H" : "A") + (c.marketKey === "double_chance" ? "X" : ""), 0, pct];
+  return [code, c.name[0], c.point ?? 0, pct]; // O/U o Y/N
+}
+
+// true / false / null (no se puede calificar)
+function gradePick([code, sel, point], r) {
+  if (!r.regular || r.hg === null || r.ag === null) return null;
+  if (code === "P") {
+    const v = r.shots?.[sel.slice(1)];
+    return v ? v[Number(sel[0])] >= point : null;
+  }
+  if (code === "R") {
+    const diff = sel[0] === "H" ? r.hg - r.ag : r.ag - r.hg;
+    return sel.endsWith("X") ? diff >= 0 : diff > 0;
+  }
+  if (code === "B") return (r.hg > 0 && r.ag > 0) === (sel === "Y");
+  const v = { G: r.hg + r.ag, C: r.corners, T: r.cards, F: r.fouls, S: r.sot }[code];
+  if (!Number.isFinite(v) || v === point) return null;
+  return v > point === (sel === "O");
+}
+
+function mondayOf(ms) {
+  const day = new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).format(new Date(ms));
+  const d = new Date(`${day}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  return d.toISOString().slice(0, 10);
+}
+
+const addTo = (totals, code, hit, pct) => {
+  const t = (totals[code] ||= [0, 0, 0]); // aciertos, total, suma de probabilidades
+  t[0] += hit ? 1 : 0; t[1]++; t[2] += pct;
+};
+
+function gradePending(results) {
+  book.pending = book.pending.filter((m) => {
+    const r = (results || []).find((x) => x.id === m.i);
+    if (!r) return Date.now() / 60000 - m.t < 5 * 1440; // aplazado o sin datos: se descarta a los 5 días
+    for (const p of m.p) {
+      const hit = gradePick(p, r);
+      if (hit === null) continue;
+      for (const totals of [book.week, book.all]) addTo(totals, p[0], hit, p[3]);
+    }
+    const star = m.s && gradePick(m.s, r);
+    if (typeof star === "boolean") for (const totals of [book.week, book.all]) addTo(totals, "X", star, m.s[3]);
+    return false;
+  });
+}
+
+const bookLines = (totals) => Object.keys(BOOK_LABEL).filter((k) => totals[k]?.[1])
+  .map((k) => { const [h, n, p] = totals[k]; return `${BOOK_LABEL[k]}: <b>${h} de ${n}</b> (${Math.round((h / n) * 100)}%, se esperaba ${Math.round(p / n)}%)`; });
+
+async function weeklySummary() {
+  const key = mondayOf(Date.now());
+  book.weekKey ||= key;
+  const hour = Number(new Intl.DateTimeFormat("en-US", { timeZone: TZ, hour: "numeric", hourCycle: "h23" }).format(new Date()));
+  if (book.weekKey === key || hour < 9) return;
+  const lines = bookLines(book.week);
+  if (lines.length) {
+    const res = await sendTelegram(`<b>📊 Resumen de la semana · futbol</b>\n\n${lines.join("\n")}\n\n<b>Desde que empezó el registro</b>\n${bookLines(book.all).join("\n")}\n\nCon menos de 20 picks en un apartado, todavía puede ser suerte`);
+    if (!res.ok) return;
+  }
+  book.week = {};
+  book.weekKey = key;
+}
+
+async function loadBook() {
+  if (book.loaded || !TG_TOKEN || !TG_CHAT_ID) return;
+  try {
+    if (book.messageId) {
+      const copy = await tgCall("forwardMessage", { from_chat_id: TG_CHAT_ID, message_id: book.messageId, disable_notification: true });
+      await tgCall("deleteMessage", { message_id: copy.message_id }).catch(() => {});
+      if (!copy.text?.startsWith(BOOK_TAG)) throw new Error("mensaje inesperado");
+      const d = JSON.parse(copy.text.slice(BOOK_TAG.length));
+      Object.assign(book, { saved: copy.text, week: d.week || {}, all: d.all || {}, weekKey: d.weekKey || null });
+      book.pending.push(...(d.pending || []).filter((m) => !book.pending.some((x) => x.i === m.i)));
+    }
+    book.loaded = true;
+    book.error = null;
+  } catch (e) {
+    book.error = e.message;
+    if (/not found/i.test(e.message)) Object.assign(book, { messageId: null, loaded: true }); // lo borraron: se empieza de nuevo
+    console.error(`Registro: no se pudo leer (${e.message})`);
+  }
+}
+
+async function saveBook() {
+  if (!book.loaded || !TG_TOKEN || !TG_CHAT_ID) return;
+  const make = () => `${BOOK_TAG}\n${JSON.stringify({ weekKey: book.weekKey, week: book.week, all: book.all, pending: book.pending })}`;
+  while (make().length > 4000 && book.pending.length) book.pending.shift(); // límite de Telegram
+  const text = make();
+  if (text === book.saved || (!book.messageId && !book.pending.length)) return;
+  try {
+    if (book.messageId) await tgCall("editMessageText", { message_id: book.messageId, text });
+    else book.messageId = (await tgCall("sendMessage", { text, disable_notification: true })).message_id;
+    book.saved = text;
+    book.error = null;
+  } catch (e) {
+    book.error = e.message;
+    if (/not found/i.test(e.message)) book.messageId = null;
+    console.error(`Registro: no se pudo guardar (${e.message})`);
   }
 }
 
@@ -1231,12 +1350,13 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   if (state.sent.has(key)) return 0;
   const all = buildCandidates(books, true);
   const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1) && c.name !== DC_ANY && !weakened(game, ctx, lineup, c)).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
-  const rows = [], briefRows = [], missing = [];
+  const rows = [], briefRows = [], missing = [], log = [];
   for (const [market, title] of FICHA) {
     // Si la estrella es de resultado, esa es la única línea de resultado
     const c = market === "result" && star && ["h2h", "double_chance"].includes(star.marketKey)
       ? { ...star, hist: soccerHits(ctx, star, game) } : fichaPick(all, market, ctx, game);
     if (!c) { missing.push(title.replace(/^\S+ /, "")); continue; }
+    log.push(bookPick(c, game));
     briefRows.push(`${title}: <b>${esc(fichaName(c))}</b> (mín. ${fmtOdds(toAmerican(1 / c.pMed))})`);
     rows.push(`${title}: <b>${esc(fichaName(c))}</b> · ${(c.pMed * 100).toFixed(0)}% · mínimo ${fmtOdds(toAmerican(1 / c.pMed))}${c.hist ? ` · recientes ${c.hist.hits}/${c.hist.total}` : ""}`);
   }
@@ -1277,6 +1397,12 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   if (!res.ok) return 0;
   state.sent.set(key, Date.now());
   if (canStake && !resent) state.units += 0.5;
+  if (lineup && ctx.espnId) {
+    log.push(...shots.map((x) => ["P", `${x.kind}${norm(x.player)}`, x.n, Math.round(x.implied * 100)]));
+    book.pending = book.pending.filter((m) => m.i !== ctx.espnId);
+    book.pending.push({ i: ctx.espnId, t: Math.round(Date.parse(game.commence_time) / 60000), p: log, ...(star ? { s: bookPick(star, game) } : {}) });
+    await saveBook();
+  }
   state.lastAlertAt = new Date().toISOString();
   await saveMemory();
   return 1;
@@ -1619,7 +1745,12 @@ async function scanLoop() {
     state.lastScanAt = new Date().toISOString();
     if (!ODDS_API_KEY && !PROPLINE_API_KEY) return fail("Falta PROPLINE_API_KEY u ODDS_API_KEY");
     if (!(await loadMemory())) return;
-    const { items } = await loadFeed();
+    const { items, results } = await loadFeed();
+    await loadBook();
+    if (book.loaded) {
+      gradePending(results);
+      await weeklySummary();
+    }
     const now = Date.now();
     const stats = { eligible: {}, games: 0, priced: 0, blocked: {}, candidates: 0, sent: 0 };
 
@@ -1692,6 +1823,7 @@ async function scanLoop() {
   } catch (e) {
     fail(`Scan: ${e.stack || e.message}`);
   } finally {
+    await saveBook();
     await saveMemory();
     scanning = false;
   }
@@ -1704,6 +1836,13 @@ const requireAdmin = (req, res, next) => {
   if (!ADMIN_TOKEN || token !== ADMIN_TOKEN) return res.status(401).json({ ok: false, error: "Falta ADMIN_TOKEN válido" });
   next();
 };
+
+// Aciertos de futbol hasta ahora, en cualquier momento
+app.get("/resultados", (_req, res) => {
+  const plain = (t) => Object.fromEntries(Object.keys(BOOK_LABEL).filter((k) => t[k]?.[1])
+    .map((k) => [BOOK_LABEL[k], `${t[k][0]} de ${t[k][1]} (${Math.round((t[k][0] / t[k][1]) * 100)}%), se esperaba ${Math.round(t[k][2] / t[k][1])}%`]));
+  res.json({ ok: book.loaded, semana: plain(book.week), total: plain(book.all), partidosPendientes: book.pending.length, error: book.error });
+});
 
 app.get("/health", (_req, res) => {
   rollDay();
