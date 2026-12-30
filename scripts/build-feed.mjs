@@ -179,7 +179,7 @@ function teamCheck(sportKey, injured, starterMap) {
     if (out.length >= 2) reasons.push(`${out.length} titulares fuera`);
     else if (out.length + doubt.length >= 3) reasons.push("3+ titulares fuera o en duda");
   }
-  return { blocked: reasons.length > 0, reasons };
+  return { blocked: reasons.length > 0, reasons, out: out.map((i) => i.name) };
 }
 
 async function buildSport(sport) {

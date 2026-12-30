@@ -238,7 +238,13 @@ function evaluatePick(game, ctx, c) {
     const own = ctx.teamCheck?.[side];
     const rival = ctx.teamCheck?.[opp];
     if (!own || !rival) blocked ||= "feed sin revisión de titulares";
-    if (own?.blocked) blocked ||= `bajas críticas propias: ${own.reasons.join(", ")}`;
+    // En props NBA, que falten titulares reparte más balones: es oportunidad, no bloqueo
+    const nbaProp = c.isProp && ctx.sport === "basketball_nba";
+    if (own?.blocked && !nbaProp) blocked ||= `bajas críticas propias: ${own.reasons.join(", ")}`;
+    if (nbaProp && own?.out?.length) {
+      score += Math.min(20, own.out.length * 8);
+      reasons.push(`Oportunidad: fuera ${own.out.slice(0, 3).join(", ")}`);
+    }
     if (side === "home") {
       score += 10;
       reasons.push("Local");
@@ -496,13 +502,16 @@ async function sendFallback(pool) {
   return 1;
 }
 
+// Over de un jugador NBA cuyo equipo tiene titulares fuera
+const hasOpportunity = (c) => Number(c.ctx?.sport === "basketball_nba" && c.ctx?.teamCheck?.[c.ctx.players?.[norm(c.description)]?.side]?.out?.length > 0);
+
 async function sendStyle(stylePool) {
   if (state.styleDay !== state.day) {
     state.styleDay = state.day;
     state.styleCount = 0;
   }
   let count = 0;
-  for (const c of [...stylePool].sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)) {
+  for (const c of [...stylePool].sort((a, b) => hasOpportunity(b) - hasOpportunity(a) || b.pMed - a.pMed || b.edgePct - a.edgePct)) {
     if (state.styleCount >= STYLE_MAX_PER_DAY || state.units + STYLE_UNITS > DAILY_MAX_UNITS) break;
     if (Date.parse(c.game.commence_time) - Date.now() < MIN_LEAD_MIN * 60000) continue;
     if (Date.now() - (state.sent.get(`game|${c.game.id}`) || 0) < COOLDOWN_MIN * 60000) continue;
