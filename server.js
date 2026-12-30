@@ -463,6 +463,9 @@ function matchupText(c) {
     .join("");
 }
 
+// Sirve para cualquier casa (Caliente, Draftea, Playdoit...): se compara a mano en su app
+const minText = (american) => `👉 Tómala solo si tu casa paga <b>${fmtOdds(american)}</b> o mejor, con la misma línea\n`;
+
 function pickLabel(c) {
   if (c.marketKey === "h2h") return `Derecha Ganador: ${c.name}`;
   if (c.marketKey === "spreads") return `Derecha Spread: ${c.name} ${fmtOdds(c.point)}`;
@@ -604,7 +607,9 @@ async function calientePrice(c) {
 
 /* ---------- Lector de Caliente.mx (Apify, protocolo MCP) ---------- */
 
-const lector = { events: new Map() };
+const lector = { events: new Map(), refused: false };
+// Si Caliente rechaza el acceso automático se respeta: no se insiste hasta el próximo reinicio
+const useLector = () => Boolean(APIFY_TOKEN) && !lector.refused;
 
 async function lectorCall(tool, args) {
   const cost = LECTOR_COST[tool];
@@ -629,7 +634,10 @@ async function lectorCall(tool, args) {
   if (!msg) throw new Error("Lector: respuesta vacía");
   if (msg.error) throw new Error(`Lector: ${String(msg.error.message).slice(0, 200)}`);
   const content = msg.result.content?.[0]?.text || "";
-  if (msg.result.isError) throw new Error(`Lector: ${content.slice(0, 200)}`);
+  if (msg.result.isError) {
+    if (/bot protection|refused the request/i.test(content)) lector.refused = true;
+    throw new Error(`Lector: ${content.slice(0, 200)}`);
+  }
   return msg.result.structuredContent || JSON.parse(content);
 }
 
@@ -691,11 +699,11 @@ function lectorPrice(ev, c) {
 }
 
 // Nunca detiene una alerta: si algo falla, solo avisa que falta el dato
-async function calienteText(c, minDecimal) {
-  if (!ODDSPAPI_KEY && !APIFY_TOKEN) return "";
-  if (c.isProp && !APIFY_TOKEN) return "Caliente: compara el momio a mano (props no incluidos)\n";
+async function calienteText(c, minDecimal, retried = false) {
+  if (!ODDSPAPI_KEY && !useLector()) return "";
+  if (c.isProp && !useLector()) return "Caliente: compara el momio a mano (props no incluidos)\n";
   try {
-    const price = APIFY_TOKEN
+    const price = useLector()
       ? lectorPrice(await lectorEvent(c.game.home_team, c.game.away_team, Date.parse(c.game.commence_time)), c)
       : await calientePrice(c);
     caliente.error = null;
@@ -707,6 +715,7 @@ async function calienteText(c, minDecimal) {
   } catch (e) {
     caliente.error = { at: new Date().toISOString(), msg: e.message };
     console.error(`Caliente: ${e.message}`);
+    if (lector.refused && !retried) return calienteText(c, minDecimal, true);
     return "Caliente: sin dato, revísala a mano\n";
   }
 }
@@ -844,7 +853,7 @@ async function sendAlerts(candidates) {
         `<b>${esc(pickLabel(c))}</b>\n` +
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
         `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b> | Score: ${c.score}\n` +
-        `Tómala solo si tu casa paga <b>${fmtOdds(minAccept)}</b> o mejor, con la misma línea\n` +
+        minText(minAccept) +
         (await calienteText(c, (1 + c.minEdge / 100) / c.pMed)) +
         (await formText(c)) +
         standingsText(c) +
@@ -882,6 +891,7 @@ async function sendFallback(pool) {
       `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
       `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
       (c.edgePct <= 0 ? `Sin ventaja: el momio paga lo justo o menos\n` : "") +
+      minText(toAmerican(1 / c.pMed)) +
       (await calienteText(c, 1 / c.pMed)) +
       (await formText(c)) +
       standingsText(c) +
@@ -975,6 +985,7 @@ async function sendStyle(stylePool) {
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
         `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
         `⚠️ Puede perder: se parece a tus aciertos, no garantiza nada\n` +
+        minText(toAmerican(1 / c.pMed)) +
         (await calienteText(c, 1 / c.pMed)) +
         (await formText(c, form)) +
         matchupText(c) +
@@ -1242,9 +1253,9 @@ app.get("/health", (_req, res) => {
     propline: { configured: Boolean(PROPLINE_API_KEY), requestsToday: state.propline, dailyBudget: PROPLINE_DAILY_BUDGET },
     provider: state.provider,
     caliente: {
-      source: APIFY_TOKEN ? "lector" : ODDSPAPI_KEY ? "oddspapi" : null,
+      source: useLector() ? "lector" : ODDSPAPI_KEY ? "oddspapi" : null,
       lectorUsdToday: state.lectorUsd, lectorDailyUsd: LECTOR_DAILY_USD,
-      configured: Boolean(APIFY_TOKEN || ODDSPAPI_KEY), requestsToday: state.oddspapi, dailyBudget: ODDSPAPI_DAILY_BUDGET,
+      lectorRefused: lector.refused, configured: Boolean(useLector() || ODDSPAPI_KEY), requestsToday: state.oddspapi, dailyBudget: ODDSPAPI_DAILY_BUDGET,
       lastOkAt: caliente.lastOkAt, error: caliente.error,
     },
     memory: { active: memory.pinned, lastSavedAt: memory.lastSavedAt, error: memory.error },
@@ -1324,7 +1335,7 @@ async function testLector(req, res) {
 
 // Prueba de Caliente con el próximo partido: gasta hasta 4 consultas de OddsPapi. ?sport=nfl para la NFL
 app.get("/test-caliente", requireAdmin, async (req, res) => {
-  if (APIFY_TOKEN) return testLector(req, res);
+  if (useLector()) return testLector(req, res);
   if (!ODDSPAPI_KEY) return res.status(400).json({ ok: false, error: "Falta APIFY_TOKEN u ODDSPAPI_KEY" });
   const sport = req.query.sport === "nfl" ? "americanfootball_nfl" : "basketball_nba";
   let partidos = null;
