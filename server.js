@@ -31,6 +31,15 @@ const BOOKS = new Set(
     .split(",").map((b) => b.trim().toLowerCase())
 );
 
+// OddsPapi: solo para saber cuánto paga Caliente. El plan gratis trae 250 consultas al mes
+const ODDSPAPI_KEY = env.ODDSPAPI_KEY || env.ODDSPAPI_API_KEY || "";
+const ODDSPAPI_BASE = env.ODDSPAPI_BASE || "https://api.oddspapi.io/v4";
+const ODDSPAPI_DAILY_BUDGET = num("ODDSPAPI_DAILY_BUDGET", 8);
+const ODDSPAPI_SPORT = {
+  basketball_nba: { sportId: 11, tournamentId: 132, moneyline: 111 },
+  americanfootball_nfl: { sportId: 14, tournamentId: 31, moneyline: 141 },
+};
+
 const ESPN_WEB_BASE = env.ESPN_WEB_BASE || "https://site.web.api.espn.com/apis/common/v3/sports";
 const POLL_SECONDS = num("POLL_SECONDS", 600);
 const BANKROLL = num("BANKROLL_MXN", 600);
@@ -87,6 +96,7 @@ const state = {
   units: 0,
   credits: 0,
   propline: 0,
+  oddspapi: 0,
   plPausedUntil: 0,
   provider: null,
   lastOddsCycle: null,
@@ -114,6 +124,7 @@ const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 const toDecimal = (a) => (a > 0 ? 1 + a / 100 : 1 + 100 / Math.abs(a));
 const toAmerican = (d) => (d >= 2 ? Math.ceil((d - 1) * 100) : Math.ceil(-100 / (d - 1)));
 const fmtOdds = (a) => (a > 0 ? `+${a}` : `${a}`);
+const showOdds = (d) => fmtOdds(Math.round(d >= 2 ? (d - 1) * 100 : -100 / (d - 1)));
 
 function median(values) {
   const s = [...values].sort((a, b) => a - b);
@@ -133,6 +144,7 @@ function rollDay() {
     state.units = 0;
     state.credits = 0;
     state.propline = 0;
+    state.oddspapi = 0;
   }
 }
 
@@ -472,6 +484,114 @@ async function sendTelegram(text) {
   }
 }
 
+/* ---------- Momio de Caliente (OddsPapi) ---------- */
+
+const caliente = { fixtures: new Map(), odds: new Map(), spreads: null, lastOkAt: null, error: null };
+
+async function papi(path, params, retry = true) {
+  if (state.oddspapi >= ODDSPAPI_DAILY_BUDGET) throw new Error("se acabaron las consultas de hoy");
+  state.oddspapi++;
+  const r = await fetch(`${ODDSPAPI_BASE}/${path}?${new URLSearchParams({ ...params, apiKey: ODDSPAPI_KEY })}`, {
+    signal: AbortSignal.timeout(45000),
+  });
+  if (r.ok) return r.json();
+  const body = await r.json().catch(() => ({}));
+  if (r.status === 404) return []; // así responde cuando no hay partidos
+  const wait = Number(body?.error?.retryMs);
+  if (r.status === 429 && retry && wait > 0 && wait <= 5000) {
+    await new Promise((ok) => setTimeout(ok, wait + 300));
+    return papi(path, params, false);
+  }
+  throw new Error(`OddsPapi ${r.status} en ${path}: ${body?.error?.code || "sin detalle"}`);
+}
+
+async function cached(map, key, minutes, load) {
+  const hit = map.get(key);
+  if (hit && Date.now() - hit.at < minutes * 60000) return hit.data;
+  const data = await load();
+  map.set(key, { at: Date.now(), data });
+  return data;
+}
+
+const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+const calienteFixtures = (sport) =>
+  cached(caliente.fixtures, sport, 12 * 60, async () => {
+    const { tournamentId } = ODDSPAPI_SPORT[sport];
+    const list = await papi("fixtures", { tournamentId, from: isoDay(Date.now()), to: isoDay(Date.now() + 2 * 86400e3) });
+    return Array.isArray(list) ? list : [];
+  });
+const calienteOdds = (sport) =>
+  cached(caliente.odds, sport, 10, async () => {
+    const list = await papi("odds-by-tournaments", { bookmaker: "caliente", tournamentIds: ODDSPAPI_SPORT[sport].tournamentId });
+    caliente.lastOkAt = new Date().toISOString();
+    return Array.isArray(list) ? list : [];
+  });
+
+// Cada línea de spread es un mercado distinto: "deporte|línea del equipo 1" -> marketIds
+async function spreadMarkets() {
+  if (caliente.spreads) return caliente.spreads;
+  const map = new Map();
+  for (const m of await papi("markets", {})) {
+    if (m.marketType !== "spreads" || !/^handicap \(incl\. overtime\)$/i.test(m.marketName || "")) continue;
+    const key = `${m.sportId}|${Number(m.handicap)}`;
+    map.set(key, [...(map.get(key) || []), m.marketId]);
+  }
+  if (map.size) caliente.spreads = map;
+  return map;
+}
+
+// Devuelve el momio decimal abierto de un lado ("1" o "2") de un mercado; el primer outcomeId es el lado 1
+function openPrice(book, marketId, sideOne) {
+  const m = book?.markets?.[marketId];
+  if (!m || m.marketActive === false || book.suspended || book.bookmakerIsActive === false) return null;
+  const p = m.outcomes?.[sideOne ? marketId : marketId + 1]?.players?.["0"];
+  return p && p.active !== false && Number(p.price) > 1 ? Number(p.price) : null;
+}
+
+const sportOf = (c) => c.ctx?.sport || c.game.sport_key;
+
+async function calientePrice(c) {
+  const sport = sportOf(c);
+  const conf = ODDSPAPI_SPORT[sport];
+  if (!conf) return null;
+  const start = Date.parse(c.game.commence_time);
+  const [home, away] = [nickname(c.game.home_team), nickname(c.game.away_team)];
+  const fixture = (await calienteFixtures(sport)).find((f) => {
+    const names = [nickname(f.participant1Name), nickname(f.participant2Name)];
+    return names.includes(home) && names.includes(away) && Math.abs(Date.parse(f.startTime) - start) < 12 * 3600e3;
+  });
+  if (!fixture) return null;
+  const book = (await calienteOdds(sport)).find((o) => o.fixtureId === fixture.fixtureId)?.bookmakerOdds?.caliente;
+  if (!book) return null;
+  const sideOne = nickname(fixture.participant1Name) === nickname(c.name);
+  if (c.marketKey === "h2h") return openPrice(book, conf.moneyline, sideOne);
+  const line = sideOne ? c.point : -c.point;
+  for (const id of (await spreadMarkets()).get(`${conf.sportId}|${line === 0 ? 0 : line}`) || []) {
+    const price = openPrice(book, id, sideOne);
+    if (price) return price;
+  }
+  return null;
+}
+
+// Nunca detiene una alerta: si algo falla, solo avisa que falta el dato
+async function calienteText(c, minDecimal) {
+  if (!ODDSPAPI_KEY) return "";
+  if (c.isProp) return "Caliente: compara el momio a mano (props no incluidos)\n";
+  try {
+    const price = await calientePrice(c);
+    caliente.error = null;
+    if (!price) return "Caliente: no encontré esta apuesta con la misma línea, revísala a mano\n";
+    const good = price >= minDecimal - 0.005;
+    return good
+      ? `✅ <b>Caliente paga ${showOdds(price)}</b>: cumple el mínimo\n`
+      : `❌ <b>Caliente paga ${showOdds(price)}</b>: menos del mínimo (${fmtOdds(toAmerican(minDecimal))}), ahí no conviene\n`;
+  } catch (e) {
+    caliente.error = { at: new Date().toISOString(), msg: e.message };
+    console.error(`Caliente: ${e.message}`);
+    return "Caliente: sin dato, revísala a mano\n";
+  }
+}
+
 /* ---------- Memoria del día (mensaje fijado en Telegram) ---------- */
 
 // Render borra memoria y disco en cada reinicio. El tope diario y las alertas enviadas se guardan
@@ -494,7 +614,7 @@ async function tgCall(method, payload) {
 function memoryText() {
   const sent = [...state.sent].filter(([, t]) => Date.now() - t < 48 * 3600e3).sort((a, b) => b[1] - a[1]).slice(0, 40);
   const data = {
-    day: state.day, units: state.units, credits: state.credits, propline: state.propline,
+    day: state.day, units: state.units, credits: state.credits, propline: state.propline, oddspapi: state.oddspapi,
     fallbackDay: state.fallbackDay, styleDay: state.styleDay, styleCount: state.styleCount,
     lastAlertAt: state.lastAlertAt, sent,
   };
@@ -508,6 +628,7 @@ function mergeMemory(d) {
     state.units = Math.max(state.units, n(d.units));
     state.credits = Math.max(state.credits, n(d.credits));
     state.propline = Math.max(state.propline, n(d.propline));
+    state.oddspapi = Math.max(state.oddspapi, n(d.oddspapi));
   }
   if (d.fallbackDay === state.day) state.fallbackDay = state.day;
   if (d.styleDay === state.day) {
@@ -604,6 +725,7 @@ async function sendAlerts(candidates) {
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
         `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b> | Score: ${c.score}\n` +
         `Tómala solo si tu casa paga <b>${fmtOdds(minAccept)}</b> o mejor, con la misma línea\n` +
+        (await calienteText(c, (1 + c.minEdge / 100) / c.pMed)) +
         (await formText(c)) +
         standingsText(c) +
         matchupText(c) +
@@ -640,6 +762,7 @@ async function sendFallback(pool) {
       `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
       `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
       (c.edgePct <= 0 ? `Sin ventaja: el momio paga lo justo o menos\n` : "") +
+      (await calienteText(c, 1 / c.pMed)) +
       (await formText(c)) +
       standingsText(c) +
       matchupText(c) +
@@ -732,6 +855,7 @@ async function sendStyle(stylePool) {
         `Mejor: <b>${fmtOdds(c.best.price)}</b> (${esc(c.best.book)}) | ${c.books} casas\n` +
         `Prob. consenso: <b>${(c.pMed * 100).toFixed(1)}%</b> | Edge: <b>${c.edgePct.toFixed(1)}%</b>\n` +
         `⚠️ Puede perder: se parece a tus aciertos, no garantiza nada\n` +
+        (await calienteText(c, 1 / c.pMed)) +
         (await formText(c, form)) +
         matchupText(c) +
         `Revisión: ${esc(c.reasons.join(" · "))}\n` +
@@ -997,6 +1121,10 @@ app.get("/health", (_req, res) => {
     lastOddsCycle: state.lastOddsCycle,
     propline: { configured: Boolean(PROPLINE_API_KEY), requestsToday: state.propline, dailyBudget: PROPLINE_DAILY_BUDGET },
     provider: state.provider,
+    caliente: {
+      configured: Boolean(ODDSPAPI_KEY), requestsToday: state.oddspapi, dailyBudget: ODDSPAPI_DAILY_BUDGET,
+      lastOkAt: caliente.lastOkAt, error: caliente.error,
+    },
     memory: { active: memory.pinned, lastSavedAt: memory.lastSavedAt, error: memory.error },
     lastAlertAt: state.lastAlertAt,
     lastError: state.lastError,
@@ -1028,6 +1156,27 @@ app.get("/verify-status", async (_req, res) => {
 app.get("/test-tg", requireAdmin, async (_req, res) => {
   const r = await sendTelegram("CazaMomios: prueba de conexión correcta.");
   res.status(r.ok ? 200 : 502).json(r);
+});
+
+// Prueba de Caliente: gasta hasta 2 consultas de OddsPapi. ?sport=nfl para la NFL
+app.get("/test-caliente", requireAdmin, async (req, res) => {
+  if (!ODDSPAPI_KEY) return res.status(400).json({ ok: false, error: "Falta ODDSPAPI_KEY" });
+  const sport = req.query.sport === "nfl" ? "americanfootball_nfl" : "basketball_nba";
+  try {
+    const fixtures = await calienteFixtures(sport);
+    const odds = await calienteOdds(sport);
+    const id = ODDSPAPI_SPORT[sport].moneyline;
+    const games = fixtures.map((f) => {
+      const book = odds.find((o) => o.fixtureId === f.fixtureId)?.bookmakerOdds?.caliente;
+      const show = (one) => { const p = openPrice(book, id, one); return p ? showOdds(p) : null; };
+      return { start: f.startTime, [f.participant1Name]: show(true), [f.participant2Name]: show(false) };
+    });
+    caliente.error = null;
+    res.json({ ok: true, sport, partidos: games.length, conMomioDeCaliente: odds.filter((o) => o.bookmakerOdds?.caliente).length, usadasHoy: state.oddspapi, games });
+  } catch (e) {
+    caliente.error = { at: new Date().toISOString(), msg: e.message };
+    res.status(502).json({ ok: false, error: e.message, usadasHoy: state.oddspapi });
+  }
 });
 
 // Opcional: solo BLOQUEA picks (no puede marcar nada como verificado). Dura hasta el próximo reinicio.
