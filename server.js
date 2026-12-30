@@ -472,6 +472,106 @@ async function sendTelegram(text) {
   }
 }
 
+/* ---------- Memoria del día (mensaje fijado en Telegram) ---------- */
+
+// Render borra memoria y disco en cada reinicio. El tope diario y las alertas enviadas se guardan
+// en un mensaje fijado del chat, que se lee al empezar cada ciclo.
+const MEMORY_TAG = "CazaMomios · memoria del bot (no borrar ni desfijar)";
+const memory = { loaded: false, messageId: null, pinned: false, covered: false, saved: "", lastSavedAt: null, error: null };
+
+async function tgCall(method, payload) {
+  const r = await fetch(`${TG_BASE}/bot${TG_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: TG_CHAT_ID, ...payload }),
+    signal: AbortSignal.timeout(20000),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || !data.ok) throw new Error(`${method} ${r.status}: ${data.description || "sin detalle"}`);
+  return data.result;
+}
+
+function memoryText() {
+  const sent = [...state.sent].filter(([, t]) => Date.now() - t < 48 * 3600e3).sort((a, b) => b[1] - a[1]).slice(0, 40);
+  const data = {
+    day: state.day, units: state.units, credits: state.credits, propline: state.propline,
+    fallbackDay: state.fallbackDay, styleDay: state.styleDay, styleCount: state.styleCount,
+    lastAlertAt: state.lastAlertAt, sent,
+  };
+  return `${MEMORY_TAG}\n${JSON.stringify(data)}`;
+}
+
+function mergeMemory(d) {
+  const n = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+  // Nunca se baja un contador: si dos instancias coinciden durante un deploy, gana el mayor
+  if (d.day === state.day) {
+    state.units = Math.max(state.units, n(d.units));
+    state.credits = Math.max(state.credits, n(d.credits));
+    state.propline = Math.max(state.propline, n(d.propline));
+  }
+  if (d.fallbackDay === state.day) state.fallbackDay = state.day;
+  if (d.styleDay === state.day) {
+    state.styleCount = Math.max(state.styleDay === state.day ? state.styleCount : 0, n(d.styleCount));
+    state.styleDay = state.day;
+  }
+  for (const [key, t] of Array.isArray(d.sent) ? d.sent : []) {
+    if (Number.isFinite(t)) state.sent.set(key, Math.max(t, state.sent.get(key) || 0));
+  }
+  if (d.lastAlertAt && (!state.lastAlertAt || d.lastAlertAt > state.lastAlertAt)) state.lastAlertAt = d.lastAlertAt;
+}
+
+// false = no se pudo leer: ese ciclo no manda nada, para no pasarse del tope
+async function loadMemory() {
+  if (!TG_TOKEN || !TG_CHAT_ID) return true;
+  memory.loaded = false;
+  try {
+    const pin = (await tgCall("getChat", {})).pinned_message;
+    const own = pin?.text?.startsWith(MEMORY_TAG) && (!pin.from || String(pin.from.id) === TG_TOKEN.split(":")[0]);
+    if (own) {
+      mergeMemory(JSON.parse(pin.text.slice(MEMORY_TAG.length)));
+      memory.messageId = pin.message_id;
+      memory.saved = pin.text;
+    }
+    memory.pinned = Boolean(own);
+    memory.covered = Boolean(pin && !own); // Telegram solo devuelve el fijado más nuevo
+    memory.loaded = true;
+    memory.error = null;
+    return true;
+  } catch (e) {
+    memory.error = e.message;
+    fail(`Memoria: no se pudo leer (${e.message}); no se envían alertas en este ciclo`);
+    return false;
+  }
+}
+
+async function saveMemory() {
+  if (!TG_TOKEN || !TG_CHAT_ID || !memory.loaded) return;
+  const text = memoryText();
+  if (text === memory.saved && memory.pinned) return;
+  try {
+    if (memory.messageId && memory.covered) {
+      // Alguien fijó otro mensaje después: se manda uno nuevo para volver a quedar primero
+      await tgCall("deleteMessage", { message_id: memory.messageId }).catch(() => {});
+      memory.messageId = null;
+    }
+    if (!memory.messageId) {
+      memory.messageId = (await tgCall("sendMessage", { text, disable_notification: true })).message_id;
+      memory.pinned = false;
+    } else if (text !== memory.saved) {
+      await tgCall("editMessageText", { message_id: memory.messageId, text });
+    }
+    memory.saved = text;
+    if (!memory.pinned) await tgCall("pinChatMessage", { message_id: memory.messageId, disable_notification: true });
+    memory.pinned = true;
+    memory.covered = false;
+    memory.lastSavedAt = new Date().toISOString();
+    memory.error = null;
+  } catch (e) {
+    memory.error = e.message;
+    fail(`Memoria: no se pudo guardar (${e.message})`);
+  }
+}
+
 async function sendAlerts(candidates) {
   const now = Date.now();
   candidates.sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct || b.score - a.score);
@@ -514,6 +614,7 @@ async function sendAlerts(candidates) {
     state.sent.set(gameKey, now);
     state.units += units;
     state.lastAlertAt = new Date().toISOString();
+    await saveMemory();
     usedGames.add(c.game.id);
     count++;
   }
@@ -550,6 +651,7 @@ async function sendFallback(pool) {
   state.units += units;
   state.sent.set(`game|${c.game.id}`, Date.now());
   state.lastAlertAt = new Date().toISOString();
+  await saveMemory();
   return 1;
 }
 
@@ -640,6 +742,7 @@ async function sendStyle(stylePool) {
     state.units += STYLE_UNITS;
     state.sent.set(`game|${c.game.id}`, Date.now());
     state.lastAlertAt = new Date().toISOString();
+    await saveMemory();
     count++;
   }
   return count;
@@ -803,6 +906,7 @@ async function scanLoop() {
     rollDay();
     state.lastScanAt = new Date().toISOString();
     if (!ODDS_API_KEY && !PROPLINE_API_KEY) return fail("Falta PROPLINE_API_KEY u ODDS_API_KEY");
+    if (!(await loadMemory())) return;
     const { items } = await loadFeed();
     const now = Date.now();
     const stats = { eligible: {}, games: 0, priced: 0, blocked: {}, candidates: 0, sent: 0 };
@@ -862,6 +966,7 @@ async function scanLoop() {
   } catch (e) {
     fail(`Scan: ${e.stack || e.message}`);
   } finally {
+    await saveMemory();
     scanning = false;
   }
 }
@@ -892,6 +997,7 @@ app.get("/health", (_req, res) => {
     lastOddsCycle: state.lastOddsCycle,
     propline: { configured: Boolean(PROPLINE_API_KEY), requestsToday: state.propline, dailyBudget: PROPLINE_DAILY_BUDGET },
     provider: state.provider,
+    memory: { active: memory.pinned, lastSavedAt: memory.lastSavedAt, error: memory.error },
     lastAlertAt: state.lastAlertAt,
     lastError: state.lastError,
   });
