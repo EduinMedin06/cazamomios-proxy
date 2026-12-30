@@ -270,6 +270,10 @@ function evaluatePick(game, ctx, c) {
     if (Number.isFinite(diff)) score += Math.round(Math.max(-10, Math.min(10, diff)));
   }
 
+  if (side && !c.isProp && ctx) {
+    score += 5 * (leadersOut(ctx, side === "home" ? "away" : "home").length - leadersOut(ctx, side).length);
+  }
+
   if (!ctx || !isFresh(ctx)) {
     if (STRICT_VERIFIED) blocked ||= "sin reporte fresco";
     else {
@@ -374,10 +378,33 @@ function standingsText(c) {
   );
 }
 
+// Líderes de temporada (puntos, pase, carrera, recepción) que están fuera o en duda seria
+const leadersOut = (ctx, side) => [
+  ...new Set(
+    (ctx?.leaders?.[side] || [])
+      .filter((l) => /^(ppg|pts|pass|rush|rec)/i.test(l.stat || ""))
+      .filter((l) => /^(out|doubtful|injured reserve)/i.test(ctx.players?.[norm(l.name)]?.status || ""))
+      .map((l) => l.name)
+  ),
+];
+
+// Un equipo sin sus anotadores contra un rival con los suyos
+function mismatchText(c) {
+  const teams = { home: c.game.home_team, away: c.game.away_team };
+  return ["home", "away"]
+    .map((side) => {
+      const other = side === "home" ? "away" : "home";
+      const missing = leadersOut(c.ctx, side);
+      if (!missing.length || leadersOut(c.ctx, other).length) return "";
+      return `⚖️ ${esc(teams[side])} sin ${esc(missing.join(", "))}; ${esc(teams[other])} con sus líderes\n`;
+    })
+    .join("");
+}
+
 function matchupText(c) {
   const ctx = c.ctx;
   if (!ctx?.standings) return "";
-  return ["away", "home"]
+  return mismatchText(c) + ["away", "home"]
     .map((side) => {
       const team = side === "home" ? c.game.home_team : c.game.away_team;
       const t = ctx.standings[side] || {};
