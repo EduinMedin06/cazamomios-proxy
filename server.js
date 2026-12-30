@@ -92,10 +92,12 @@ const PROP_MARKETS = {
   americanfootball_nfl: ["player_pass_yds", "player_rush_yds", "player_reception_yds"],
 };
 // Futbol: ganador y goles llegan por liga; esto se pide por partido
-const SOCCER_EVENT_MARKETS = ["double_chance", "both_teams_to_score", "total_corners", "total_cards"];
+const SOCCER_EVENT_MARKETS = ["double_chance", "both_teams_to_score", "total_corners", "total_cards", "total_fouls", "total_shots_on_target", "player_shots_on_target", "player_shots"];
 for (const s of Object.keys(LEAGUE_NAME)) PROP_MARKETS[s] = SOCCER_EVENT_MARKETS;
 const MIN_BOOKS_CARDS = num("MIN_BOOKS_CARDS", 2); // muy pocas casas publican tarjetas
-const SOCCER_TOTAL = { totals: ["goals", "goles"], total_corners: ["corners", "córners"], total_cards: ["cards", "tarjetas"] };
+const SOCCER_TOTAL = { totals: ["goals", "goles"], total_corners: ["corners", "córners"], total_cards: ["cards", "tarjetas"],
+  total_fouls: ["fouls", "faltas"], total_shots_on_target: ["sot", "tiros al arco"] };
+const FEW_BOOKS = new Set(["total_cards", "total_fouls", "total_shots_on_target"]);
 const UNIT_LABEL = {
   player_points_rebounds_assists: "pts+reb+ast",
   player_points: "pts",
@@ -415,6 +417,7 @@ function buildCandidates(bookmakers = [], soccer = false) {
   const groups = new Map();
   for (const bm of bookmakers) {
     for (const m of bm.markets || []) {
+      if (soccer && m.key.startsWith("player_")) continue; // se tratan aparte (playerShots)
       const pairs = new Map();
       for (const o of m.outcomes || []) {
         const line =
@@ -447,6 +450,7 @@ function buildCandidates(bookmakers = [], soccer = false) {
             });
           }
           const g = groups.get(key);
+          if (g.prices.some((p) => p.book === bm.title)) return; // cada casa cuenta una sola vez
           g.fair.push(implied[i] / total);
           g.prices.push({ price: o.price, book: bm.title });
         });
@@ -454,7 +458,7 @@ function buildCandidates(bookmakers = [], soccer = false) {
     }
   }
   return [...groups.values()]
-    .filter((g) => g.prices.length >= (g.marketKey === "total_cards" ? MIN_BOOKS_CARDS : MIN_BOOKS))
+    .filter((g) => g.prices.length >= (FEW_BOOKS.has(g.marketKey) ? MIN_BOOKS_CARDS : MIN_BOOKS))
     .map((g) => {
       const best = g.prices.reduce((a, b) => (toDecimal(b.price) > toDecimal(a.price) ? b : a));
       const pMed = median(g.fair);
@@ -1002,6 +1006,98 @@ async function sendAlerts(candidates) {
   return count;
 }
 
+/* ---------- Ficha de futbol: un mensaje por partido con todos los apartados ---------- */
+
+const FICHA = [
+  ["h2h", "🏆 Ganador (90 min)"], ["double_chance", "🛡 Doble oportunidad"], ["totals", "⚽ Goles"], ["both_teams_to_score", "🥅 Ambos anotan"],
+  ["total_corners", "🚩 Córners"], ["total_cards", "🟨 Tarjetas"], ["total_fouls", "✋ Faltas"], ["total_shots_on_target", "🎯 Tiros al arco del partido"],
+];
+
+const fichaName = (c) =>
+  c.marketKey === "both_teams_to_score" ? (c.name === "Yes" ? "Sí" : "No")
+    : SOCCER_TOTAL[c.marketKey] ? `${c.name === "Over" ? "Más" : "Menos"} de ${c.point}` : c.name;
+
+// La meta de cada apartado: ni la línea regalada (+0.5) ni la improbable
+function fichaPick(list, key, ctx, game) {
+  const options = list.filter((c) => c.marketKey === key).map((c) => ({ ...c, hist: soccerHits(ctx, c, game) }));
+  if (key === "h2h") return options.sort((a, b) => b.pMed - a.pMed)[0];
+  return options
+    .filter((c) => c.pMed >= 0.52 && c.pMed <= 0.78 && !(key === "totals" && c.point < 1))
+    .filter((c) => !c.hist || c.hist.total < 6 || c.hist.hits / c.hist.total >= 0.4)
+    .sort((a, b) => Math.abs(a.pMed - 0.63) - Math.abs(b.pMed - 0.63))[0];
+}
+
+// Tiros por jugador: las casas solo ofrecen "N o más", sin el lado contrario, así que no se puede quitar su comisión
+function playerShots(books, ctx) {
+  const groups = new Map();
+  for (const b of books) {
+    for (const m of b.markets) {
+      const kind = { player_shots_on_target: 1, player_shots: 0 }[m.key];
+      if (kind === undefined) continue;
+      for (const o of m.outcomes) {
+        const plus = /^(\d+)\+/.exec(o.label || "");
+        const n = plus ? Number(plus[1]) : /^over/i.test(o.label || "") && Number.isFinite(o.point) ? Math.floor(o.point) + 1 : null;
+        if (!n || !o.description || !o.price) continue;
+        const key = `${kind}|${norm(o.description)}|${n}`;
+        if (!groups.has(key)) groups.set(key, { kind, n, player: o.description, prices: [] });
+        const g = groups.get(key);
+        if (!g.prices.some((p) => p.book === b.title)) g.prices.push({ price: o.price, book: b.title });
+      }
+    }
+  }
+  const best = new Map();
+  for (const g of groups.values()) {
+    const games = ctx.shots?.[norm(g.player)] || [];
+    const hits = games.filter((v) => v[g.kind] >= g.n).length;
+    const implied = median(g.prices.map((p) => 1 / toDecimal(p.price)));
+    if (games.length < 3 || hits / games.length < 0.6 || implied < 0.45 || implied > 0.82) continue;
+    const top = g.prices.reduce((a, b) => (toDecimal(b.price) > toDecimal(a.price) ? b : a));
+    const row = { ...g, hits, total: games.length, implied, top, rate: hits / games.length };
+    const prev = best.get(norm(g.player));
+    if (!prev || row.rate > prev.rate || (row.rate === prev.rate && row.kind > prev.kind)) best.set(norm(g.player), row);
+  }
+  return [...best.values()].sort((a, b) => b.rate - a.rate || b.total - a.total || b.implied - a.implied).slice(0, 5);
+}
+
+async function sendFicha(game, ctx, books, passed) {
+  const key = `ficha|${game.id}`;
+  if (state.sent.has(key)) return 0;
+  const all = buildCandidates(books, true);
+  const rows = [], missing = [];
+  for (const [market, title] of FICHA) {
+    const c = fichaPick(all, market, ctx, game);
+    if (!c) { missing.push(title.replace(/^\S+ /, "")); continue; }
+    rows.push(`${title}: <b>${esc(fichaName(c))}</b> · ${(c.pMed * 100).toFixed(0)}% · mínimo ${fmtOdds(toAmerican(1 / c.pMed))}${c.hist ? ` · recientes ${c.hist.hits}/${c.hist.total}` : ""}`);
+  }
+  const shots = playerShots(books, ctx);
+  if (rows.length + (shots.length ? 1 : 0) < 2) return 0; // aún hay pocos momios: se intenta en el siguiente ciclo
+  if (!shots.length) missing.push("Tiros por jugador");
+
+  const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1)).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
+  const canStake = star && DAILY_MAX_UNITS - state.units >= 0.5;
+  const when = new Intl.DateTimeFormat("es-MX", { timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(game.commence_time));
+  const head =
+    `<b>⚽ FICHA · ${LEAGUE_NAME[ctx.sport]}</b>\n<b>${esc(game.away_team)} @ ${esc(game.home_team)}</b> (${esc(when)})\n\n` +
+    (star
+      ? `⭐ <b>Pasó tus filtros:</b> ${esc(pickLabel(star))}\n${(star.pMed * 100).toFixed(1)}% · ${minText(toAmerican((1 + star.minEdge / 100) / star.pMed))}` +
+        (canStake ? `Stake: <b>0.5u ($${(0.5 * UNIT).toFixed(0)} MXN)</b> | Hoy: ${state.units + 0.5}/${DAILY_MAX_UNITS}u\n` : `Tope diario alcanzado: hoy ya no la metas\n`)
+      : `Ninguna opción pasó todos tus filtros. Lo de abajo es orientación, no recomendación\n`) +
+    `\n<b>Opción por apartado</b>\n${rows.join("\n")}\n` +
+    (shots.length
+      ? `\n<b>👤 Tiros por jugador</b> (si es titular)\n${shots.map((s) => `${esc(s.player)}: <b>${s.n}+ ${s.kind ? "al arco" : "tiros"}</b> · cumplió ${s.hits}/${s.total} · paga ${fmtOdds(s.top.price)} (${esc(s.top.book)})`).join("\n")}\n`
+      : "") +
+    (missing.length ? `\nSin opción clara o sin momios: ${esc(missing.join(", "))}\n` : "") +
+    `\n⚠️ No las metas todas: son del mismo partido y pueden perder juntas. Lesiones sin verificar, revisa la alineación\n`;
+  const context = `\n<b>Cómo llegan</b>\n${soccerText({ game, ctx })}`;
+  const res = await sendTelegram(head.length + context.length < 3900 ? head + context : head);
+  if (!res.ok) return 0;
+  state.sent.set(key, Date.now());
+  if (canStake) state.units += 0.5;
+  state.lastAlertAt = new Date().toISOString();
+  await saveMemory();
+  return 1;
+}
+
 async function sendFallback(pool) {
   const hour = Number(new Intl.DateTimeFormat("en-US", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(new Date()));
   if (!FALLBACK_ENABLED || hour < FALLBACK_HOUR || state.units > 0 || state.fallbackDay === state.day) return 0;
@@ -1212,11 +1308,13 @@ function cleanBooks(bookmakers, rename) {
     .filter((b) => BOOKS.has(String(b.key).toLowerCase()))
     .map((b) => ({
       title: b.title || b.key,
-      markets: (b.markets || []).map((m) => ({
+      // "totals" también trae goles de un solo equipo (team) y de un solo tiempo (period): no son del partido completo
+      markets: (b.markets || []).filter((m) => !m.period && !m.team).map((m) => ({
         key: m.key,
         outcomes: (m.outcomes || []).map((o) => ({
           name: fix(o),
           ...(o.dc ? { dc: true } : {}),
+          ...(m.key.startsWith("player_") ? { label: o.name } : {}),
           price: Number(o.price),
           point: o.point === undefined || o.point === null ? o.point : Number(o.point),
           description: o.description ? o.description.replace(/\s*\([^)]*\)\s*$/, "") : o.description,
@@ -1373,6 +1471,14 @@ async function scanLoop() {
       for (const g of open) {
         const ctx = findContext(g, items);
         if (STRICT_VERIFIED && (!ctx || !isFresh(ctx))) continue;
+        if (isSoccer(sport)) {
+          stats.games++;
+          if (!ctx || Date.parse(g.commence_time) - now > PROPS_WINDOW_HOURS * 3600e3 || state.sent.has(`ficha|${g.id}`)) continue;
+          const extra = (await getProps(sport, g)) || [];
+          const books = [...g.bookmakers, ...extra];
+          stats.fichas = (stats.fichas || 0) + (await sendFicha(g, ctx, books, selectCandidates(g, ctx, books, stats, [], [])));
+          continue;
+        }
         candidates.push(...selectCandidates(g, ctx, g.bookmakers, stats, pool, stylePool));
 
         stats.games++;
@@ -1390,7 +1496,7 @@ async function scanLoop() {
     stats.pool = pool.length;
     stats.styleSent = await sendStyle(stylePool);
     state.lastCycle = stats;
-    if (stats.games) state.lastOddsCycle = { at: new Date().toISOString(), ...stats };
+    if (stats.games || stats.priced) state.lastOddsCycle = { at: new Date().toISOString(), ...stats };
     console.log(`Ciclo: ${JSON.stringify(stats)}`);
   } catch (e) {
     fail(`Scan: ${e.stack || e.message}`);

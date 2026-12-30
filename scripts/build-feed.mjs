@@ -218,7 +218,7 @@ async function pool(list, size, fn) {
 }
 
 async function statsOf(leagueSlug, id) {
-  if (matchStats[id]) return matchStats[id];
+  if (matchStats[id]?.players) return matchStats[id];
   try {
     const data = await getJson(`${BASE}/soccer/${leagueSlug}/summary?event=${id}`, 2);
     const sum = (name) => {
@@ -228,7 +228,20 @@ async function statsOf(leagueSlug, id) {
     };
     const [corners, fouls, yellow, red] = ["wonCorners", "foulsCommitted", "yellowCards", "redCards"].map(sum);
     if (corners === null && yellow === null) return null;
-    matchStats[id] = { corners, fouls, cards: yellow === null ? null : yellow + (red ?? 0) };
+    // Tiros por jugador: solo quienes sí jugaron. [tiros, tiros al arco]
+    const players = {};
+    for (const t of data.rosters || []) {
+      for (const p of t.roster || []) {
+        const stat = (n) => { const v = (p.stats || []).find((s) => s.name === n); return v ? Number(v.value ?? v.displayValue) : NaN; };
+        const [shots, onTarget] = [stat("totalShots"), stat("shotsOnTarget")];
+        const entered = p.subbedIn === true || p.subbedIn?.didSub === true;
+        if ((p.starter || entered) && p.athlete?.displayName && Number.isFinite(shots) && Number.isFinite(onTarget)) {
+          (players[String(t.team?.id)] ||= {})[norm(p.athlete.displayName)] = [shots, onTarget];
+        }
+      }
+    }
+    delete matchStats[id];
+    matchStats[id] = { corners, fouls, sot: sum("shotsOnTarget"), cards: yellow === null ? null : yellow + (red ?? 0), players };
     return matchStats[id];
   } catch (e) {
     console.error(`Estadísticas ${id}: ${e.message}`);
@@ -283,9 +296,11 @@ async function enrichSoccer(sport, g, item, schedules) {
     const played = cal.past.filter((e) => e.state === "post" && Date.parse(e.date) < start && e.gf !== null && e.ga !== null)
       .sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
     const next = cal.future.filter((e) => Date.parse(e.date) > start + 3 * 3600e3).sort((a, b) => Date.parse(a.date) - Date.parse(b.date))[0];
-    item.recent[side] = await pool(played.slice(0, 5), 3, async (e) => ({
-      date: e.date.slice(0, 10), league: e.league, slug: e.slug, home: e.home, rival: e.rival, gf: e.gf, ga: e.ga, ...(await statsOf(e.slug, e.id)),
-    }));
+    item.recent[side] = await pool(played.slice(0, 5), 3, async (e) => {
+      const { players, ...stats } = (await statsOf(e.slug, e.id)) || {};
+      for (const [name, v] of Object.entries(players?.[id] || {})) ((item.shots ||= {})[name] ||= []).push(v);
+      return { date: e.date.slice(0, 10), league: e.league, slug: e.slug, home: e.home, rival: e.rival, gf: e.gf, ga: e.ga, ...stats };
+    });
     if (next) item.next[side] = { league: next.league, slug: next.slug, rival: next.rival, days: Math.round((Date.parse(next.date) - start) / 86400e3) };
     const last = played[0];
     rests.push(last ? Math.max(0, Math.round((start - Date.parse(last.date)) / 86400e3) - 1) : null);
@@ -422,7 +437,7 @@ for (const sport of SPORTS) {
 if (errors.length === SPORTS.length || (expected > 0 && items.length === 0)) process.exit(1);
 
 // Solo se conservan los partidos más recientes para que el archivo no crezca sin límite
-matchStats = Object.fromEntries(Object.entries(matchStats).slice(-1500));
+matchStats = Object.fromEntries(Object.entries(matchStats).slice(-400));
 await mkdir(dirname(OUT), { recursive: true });
 await writeFile(OUT, JSON.stringify({ generatedAt: new Date().toISOString(), source: "ESPN", errors, items, matchStats }));
 console.log(`Escrito ${OUT} con ${items.length} partidos`);
