@@ -53,6 +53,7 @@ const LECTOR_COST = { search_events: 0.003, get_event_odds: 0.01 };
 const ESPN_WEB_BASE = env.ESPN_WEB_BASE || "https://site.web.api.espn.com/apis/common/v3/sports";
 const ESPN_SITE_BASE = env.ESPN_SITE_BASE || "https://site.api.espn.com/apis/site/v2/sports";
 const LINEUP_MIN = num("LINEUP_MIN", 90); // desde cuántos minutos antes se busca la alineación
+const SOCCER_PREVIEW = env.SOCCER_PREVIEW === "true"; // por defecto solo se manda la ficha con alineación confirmada
 const SOCCER_INTERVAL_MIN = num("SOCCER_INTERVAL_MIN", 9);
 const POLL_SECONDS = num("POLL_SECONDS", 600);
 const BANKROLL = num("BANKROLL_MXN", 600);
@@ -1566,7 +1567,7 @@ async function scanLoop() {
           if (!ctx || left > PROPS_WINDOW_HOURS * 3600e3 || state.sent.has(`final|${g.id}`)) continue;
           const lineup = left <= LINEUP_MIN * 60000 ? await getLineup(ctx) : null;
           if (lineup) stats.lineups = (stats.lineups || 0) + 1;
-          if (!lineup && state.sent.has(`ficha|${g.id}`)) continue;
+          if (!lineup && (!SOCCER_PREVIEW || state.sent.has(`ficha|${g.id}`))) continue;
           const extra = (await getProps(sport, g)) || [];
           const books = [...g.bookmakers, ...extra];
           stats.fichas = (stats.fichas || 0) + (await sendFicha(g, ctx, books, selectCandidates(g, ctx, books, stats, [], []), lineup));
