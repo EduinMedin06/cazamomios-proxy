@@ -21,13 +21,26 @@ const norm = (s) =>
 const OUT_STATUS = /^(out|doubtful|injured reserve|ir|suspension|suspended|physically unable|pup|non football)/i;
 const DOUBT_STATUS = /^(questionable|day-to-day|day to day)/i;
 
+// Pocas descargas a la vez: cada respuesta de ESPN pesa y Render gratis solo tiene 512 MB
+const MAX_PARALLEL = Number(process.env.ESPN_PARALLEL) || 3;
+let active = 0;
+const waiting = [];
+const acquire = () => (active < MAX_PARALLEL ? (active++, Promise.resolve()) : new Promise((ok) => waiting.push(ok)));
+const release = () => { const next = waiting.shift(); if (next) next(); else active--; };
+
 async function getJson(url, tries = 3) {
   for (let i = 1; ; i++) {
+    await acquire();
+    let held = true;
+    const free = () => { if (held) { held = false; release(); } };
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return await r.json();
+      const data = await r.json();
+      free();
+      return data;
     } catch (e) {
+      free();
       if (i >= tries) throw new Error(`${e.message} en ${url}`);
       await new Promise((res) => setTimeout(res, 1500 * i));
     }
@@ -599,4 +612,5 @@ matchStats = Object.fromEntries(Object.entries(matchStats).slice(-600));
 await mkdir(dirname(OUT), { recursive: true });
 await writeFile(OUT, JSON.stringify({ generatedAt: new Date().toISOString(), source: "ESPN", errors, items, results, matchStats }));
 console.log(`Tipos de tarjeta: ${JSON.stringify(cardTypes)}`);
+console.log(`Memoria máxima: ${Math.round(process.resourceUsage().maxRSS / 1024)} MB en ${Math.round(process.uptime())} s`);
 console.log(`Escrito ${OUT} con ${items.length} partidos`);

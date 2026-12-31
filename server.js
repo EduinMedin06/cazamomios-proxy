@@ -179,7 +179,7 @@ function rollDay() {
 // El horario de GitHub Actions puede atrasarse horas: Render genera su propio feed cuando hace falta.
 const FEED_SCRIPT = fileURLToPath(new URL("./scripts/build-feed.mjs", import.meta.url));
 const LOCAL_FEED = "/tmp/cazamomios-feed.json";
-const FEED_REFRESH_MIN = num("FEED_REFRESH_MIN", 30);
+const FEED_REFRESH_MIN = num("FEED_REFRESH_MIN", 60);
 let lastBuild = 0;
 let building = null;
 
@@ -188,7 +188,7 @@ function buildLocalFeed() {
   if (Date.now() - lastBuild < FEED_REFRESH_MIN * 60000) return Promise.resolve();
   lastBuild = Date.now();
   building = new Promise((resolve) => {
-    execFile(process.execPath, [FEED_SCRIPT], { env: { ...env, FEED_OUT: LOCAL_FEED }, timeout: 180000 }, (err, stdout, stderr) => {
+    execFile(process.execPath, ["--max-old-space-size=200", FEED_SCRIPT], { env: { ...env, FEED_OUT: LOCAL_FEED }, timeout: 300000 }, (err, stdout, stderr) => {
       if (stdout) console.log(stdout.trim());
       if (stderr) console.error(stderr.trim());
       if (err) fail(`Generador local del feed: ${err.message.split("\n")[0]}`);
@@ -1493,7 +1493,10 @@ const STAT_NAMES = {
   player_rush_yds: ["rushingYards"],
   player_reception_yds: ["receivingYards"],
 };
-const gamelogCache = new Map();
+const gamelogCache = new Map(); // solo números: guardar la respuesta completa llenaba la memoria
+
+// Un error suelto se anota en Logs en vez de tirar el servidor
+process.on("unhandledRejection", (e) => console.error(`Error no controlado: ${e?.stack || e}`));
 
 async function lastFive(c) {
   const id = c.ctx?.players?.[norm(c.description)]?.id;
@@ -1505,7 +1508,22 @@ async function lastFive(c) {
     if (!data || Date.now() - data.at > 3 * 3600e3) {
       const r = await fetch(`${ESPN_WEB_BASE}/${path}/athletes/${id}/gamelog`, { signal: AbortSignal.timeout(15000) });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      data = { at: Date.now(), json: await r.json() };
+      const full = await r.json();
+      const names = full.names || [];
+      const keep = [...new Set(Object.values(STAT_NAMES).flat())].filter((n) => names.includes(n));
+      const slim = {
+        names: keep,
+        events: {},
+        seasonTypes: (full.seasonTypes || []).map((s) => ({
+          displayName: s.displayName,
+          categories: (s.categories || []).map((cat) => ({
+            events: (cat.events || []).map((e) => ({ eventId: e.eventId, stats: keep.map((n) => e.stats?.[names.indexOf(n)]) })),
+          })),
+        })),
+      };
+      for (const [k, e] of Object.entries(full.events || {})) slim.events[k] = { gameDate: e.gameDate };
+      data = { at: Date.now(), json: JSON.parse(JSON.stringify(slim)) }; // copia: no retiene la respuesta original
+      if (gamelogCache.size >= 300) gamelogCache.delete(gamelogCache.keys().next().value);
       gamelogCache.set(`${path}/${id}`, data);
     }
     const g = data.json;
@@ -1913,6 +1931,7 @@ app.get("/health", (_req, res) => {
     lastOddsCycle: state.lastOddsCycle,
     propline: { configured: Boolean(PROPLINE_API_KEY), requestsToday: state.propline, dailyBudget: PROPLINE_DAILY_BUDGET },
     provider: state.provider,
+    server: { memoryMB: Math.round(process.memoryUsage().rss / 1048576), upMinutes: Math.round(process.uptime() / 60) },
     caliente: {
       source: useLector() ? "lector" : ODDSPAPI_KEY ? "oddspapi" : null,
       lectorUsdToday: state.lectorUsd, lectorDailyUsd: LECTOR_DAILY_USD,
