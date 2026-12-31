@@ -203,10 +203,13 @@ function teamCheck(sportKey, injured, starterMap) {
 
 // Estadísticas de partidos terminados: no cambian, así que se guardan en el propio feed y se piden una sola vez
 let matchStats = {};
+const previousBoxes = new Map();
 async function loadPreviousStats() {
   if (!process.env.NEWS_FEED_URL) return;
   try {
-    matchStats = (await getJson(process.env.NEWS_FEED_URL, 1)).matchStats || {};
+    const prev = await getJson(process.env.NEWS_FEED_URL, 1);
+    matchStats = prev.matchStats || {};
+    for (const r of prev.results || []) if (r.box) previousBoxes.set(r.id, r);
   } catch (e) {
     console.error(`Sin estadísticas previas: ${e.message}`);
   }
@@ -478,6 +481,32 @@ async function buildSoccer(sport) {
   return { items, expected: pre.length };
 }
 
+// Marcador y números por jugador de NBA/NFL, para calificar los picks enviados
+async function finalBox(sport, g) {
+  const id = String(g.id);
+  if (previousBoxes.has(id)) return previousBoxes.get(id);
+  const data = await getJson(`${BASE}/${sport.path}/summary?event=${id}`, 2);
+  const box = {};
+  for (const team of data.boxscore?.players || []) {
+    for (const group of team.statistics || []) {
+      const labels = group.labels || group.names || [];
+      const col = (l) => labels.indexOf(l);
+      // NBA: PTS, REB, AST. NFL: YDS de cada categoría
+      const want = sport.key === "basketball_nba" ? { pts: col("PTS"), reb: col("REB"), ast: col("AST") }
+        : { passing: { pass: col("YDS") }, rushing: { rush: col("YDS") }, receiving: { rec: col("YDS") } }[group.name];
+      if (!want) continue;
+      for (const a of group.athletes || []) {
+        if (!a.athlete?.displayName || a.didNotPlay || !a.stats?.length) continue;
+        const row = (box[norm(a.athlete.displayName)] ||= {});
+        for (const [k, i] of Object.entries(want)) if (i >= 0 && Number.isFinite(Number(a.stats[i]))) row[k] = Number(a.stats[i]);
+      }
+    }
+  }
+  const [hg, ag] = [Number(g.score.home), Number(g.score.away)];
+  if (!Object.keys(box).length || !Number.isFinite(hg) || !Number.isFinite(ag)) return null;
+  return { id, event: `${g.away.displayName} @ ${g.home.displayName}`, regular: true, hg, ag, box };
+}
+
 async function buildSport(sport) {
   if (sport.soccer) return buildSoccer(sport);
   const now = Date.now();
@@ -488,6 +517,8 @@ async function buildSport(sport) {
     leagueInjuries(sport.path),
   ]);
   const pre = upcoming.filter((g) => g.state === "pre" && Date.parse(g.date) > now);
+  const done = history.filter((g) => g.state === "post" && /FINAL/.test(g.status) && Date.parse(g.date) > now - 4 * 86400e3);
+  results.push(...(await pool(done, 3, (g) => finalBox(sport, g).catch((e) => (console.error(`Resultado ${g.id}: ${e.message}`), null)))).filter(Boolean));
 
   const cache = new Map();
   const teamData = (id) => {
@@ -506,6 +537,7 @@ async function buildSport(sport) {
         injuriesBySide: { home: [], away: [] },
         restBySide: { home: 0, away: 0 },
         restKnown: true,
+        espnId: String(g.id),
         teamCheck: {},
         standings: {},
         leaders: {},

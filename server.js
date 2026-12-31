@@ -78,8 +78,9 @@ const FALLBACK_MIN_PROB = num("FALLBACK_MIN_PROB", 0.55);
 const FALLBACK_UNITS = 0.5;
 // Estilo de referencia: Over de jugador con momio cercano a parejo
 const STYLE_MAX_PER_DAY = num("STYLE_MAX_PER_DAY", 2);
-const STYLE_MIN_ODDS = num("STYLE_MIN_ODDS", -135);
+const STYLE_MIN_ODDS = num("STYLE_MIN_ODDS", -180);
 const STYLE_MAX_ODDS = num("STYLE_MAX_ODDS", 130);
+const STYLE_MIN_PROB = num("STYLE_MIN_PROB", 0.55); // abajo de esto es casi un volado
 const STYLE_UNITS = 0.5;
 const COOLDOWN_MIN = num("COOLDOWN_MIN", 720);
 const MIN_LEAD_MIN = num("MIN_LEAD_MIN", 10);
@@ -518,7 +519,7 @@ function selectCandidates(game, ctx, bookmakers, stats, pool, stylePool) {
   const priced = buildCandidates(bookmakers, isSoccer(ctx?.sport));
   stats.priced += priced.length;
   for (const c of priced) {
-    if (c.isProp && c.name === "Over" && c.edgePct >= 0 && c.best.price >= STYLE_MIN_ODDS && c.best.price <= STYLE_MAX_ODDS) {
+    if (c.isProp && c.name === "Over" && c.pMed >= STYLE_MIN_PROB && c.edgePct >= 0 && c.best.price >= STYLE_MIN_ODDS && c.best.price <= STYLE_MAX_ODDS) {
       const s = evaluatePick(game, ctx, c);
       if (!s.blocked) stylePool.push({ ...c, game, ctx, score: s.score, reasons: s.reasons });
     }
@@ -982,6 +983,7 @@ const BOOK_TAG = "CazaMomios · registro de picks (no borrar)";
 const book = { loaded: false, messageId: null, saved: "", pending: [], week: {}, all: {}, weekKey: null, error: null };
 const BOOK_LABEL = {
   X: "⭐ Estrellas", R: "🏆 Resultado", G: "⚽ Goles", B: "🥅 Ambos anotan", C: "🚩 Córners", T: "🟨 Tarjetas",
+  V: "✅ NBA/NFL verificadas", M: "🔸 NBA/NFL mejor disponible", E: "🔹 NBA/NFL estilo referencia",
   F: "✋ Faltas", S: "🎯 Tiros al arco del partido", P: "👤 Tiros por jugador",
 };
 const BOOK_CODE = { h2h: "R", double_chance: "R", totals: "G", both_teams_to_score: "B", total_corners: "C", total_cards: "T", total_fouls: "F", total_shots_on_target: "S" };
@@ -994,9 +996,38 @@ function bookPick(c, game) {
   return [code, c.name[0], c.point ?? 0, pct]; // O/U o Y/N
 }
 
+// NBA y NFL: se anotan por tipo de alerta (V, M, E)
+const BOOK_STAT = {
+  player_points: "pts", player_rebounds: "reb", player_assists: "ast", player_points_rebounds_assists: "pra",
+  player_pass_yds: "pass", player_rush_yds: "rush", player_reception_yds: "rec",
+};
+async function bookAlert(code, c) {
+  if (!c.ctx?.espnId || isSoccer(c.ctx.sport)) return;
+  const side = c.name === c.game.home_team ? "H" : "A";
+  const sel = c.isProp ? `${BOOK_STAT[c.marketKey]}:${c.name[0]}:${norm(c.description)}` : `${c.marketKey === "h2h" ? "ml" : "sp"}:${side}`;
+  const pick = [code, sel, c.point ?? 0, Math.round(c.pMed * 100)];
+  const same = book.pending.find((m) => m.i === c.ctx.espnId);
+  if (same) same.p.push(pick);
+  else book.pending.push({ i: c.ctx.espnId, t: Math.round(Date.parse(c.game.commence_time) / 60000), p: [pick] });
+  await saveBook();
+}
+
+function gradeAlert([, sel, point], r) {
+  const [kind, side, player] = sel.split(":");
+  if (kind === "ml" || kind === "sp") {
+    const diff = (side === "H" ? r.hg - r.ag : r.ag - r.hg) + (kind === "sp" ? point : 0);
+    return diff === 0 ? null : diff > 0;
+  }
+  const row = r.box?.[player];
+  if (!row) return null; // no jugó
+  const v = kind === "pra" ? row.pts + row.reb + row.ast : row[kind];
+  return !Number.isFinite(v) || v === point ? null : v > point === (side === "O");
+}
+
 // true / false / null (no se puede calificar)
-function gradePick([code, sel, point], r) {
+function gradePick([code, sel, point, pct], r) {
   if (!r.regular || r.hg === null || r.ag === null) return null;
+  if ("VME".includes(code)) return gradeAlert([code, sel, point, pct], r);
   if (code === "P") {
     const v = r.shots?.[sel.slice(1)];
     return v ? v[Number(sel[0])] >= point : null;
@@ -1048,7 +1079,7 @@ async function weeklySummary() {
   if (book.weekKey === key || hour < 9) return;
   const lines = bookLines(book.week);
   if (lines.length) {
-    const res = await sendTelegram(`<b>📊 Resumen de la semana · futbol</b>\n\n${lines.join("\n")}\n\n<b>Desde que empezó el registro</b>\n${bookLines(book.all).join("\n")}\n\nCon menos de 20 picks en un apartado, todavía puede ser suerte`);
+    const res = await sendTelegram(`<b>📊 Resumen de la semana</b>\n\n${lines.join("\n")}\n\n<b>Desde que empezó el registro</b>\n${bookLines(book.all).join("\n")}\n\nCon menos de 20 picks en un apartado, todavía puede ser suerte`);
     if (!res.ok) return;
   }
   book.week = {};
@@ -1135,6 +1166,8 @@ async function sendAlerts(candidates) {
     const gameKey = `game|${c.game.id}`;
     if (now - (state.sent.get(gameKey) || 0) < COOLDOWN_MIN * 60000) continue;
 
+    if (!(await solidForm(c)).ok) continue;
+
     // Sin reporte de lesiones se arriesga lo mínimo
     const wanted = c.ctx?.injuriesKnown === false ? 0.5 : unitsFor(c.edgePct);
     const units = Math.min(wanted, DAILY_MAX_UNITS - state.units);
@@ -1165,6 +1198,7 @@ async function sendAlerts(candidates) {
     if (!res.ok) continue;
     state.sent.set(gameKey, now);
     state.units += units;
+    await bookAlert("V", c);
     state.lastAlertAt = new Date().toISOString();
     await saveMemory();
     usedGames.add(c.game.id);
@@ -1412,9 +1446,11 @@ async function sendFicha(game, ctx, books, passed, lineup) {
 async function sendFallback(pool) {
   const hour = Number(new Intl.DateTimeFormat("en-US", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(new Date()));
   if (!FALLBACK_ENABLED || hour < FALLBACK_HOUR || state.units > 0 || state.fallbackDay === state.day) return 0;
-  const c = pool
+  const ranked = pool
     .filter((x) => Date.parse(x.game.commence_time) - Date.now() >= MIN_LEAD_MIN * 60000)
-    .sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct || b.score - a.score)[0];
+    .sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct || b.score - a.score);
+  let c = null;
+  for (const x of ranked.slice(0, 15)) if ((await solidForm(x)).ok) { c = x; break; }
   if (!c) return 0;
   const units = Math.min(FALLBACK_UNITS, DAILY_MAX_UNITS);
   const level = c.pMed >= 0.65 ? "ALTA" : "MEDIA";
@@ -1439,6 +1475,7 @@ async function sendFallback(pool) {
   if (!res.ok) return 0;
   state.fallbackDay = state.day;
   state.units += units;
+  await bookAlert("M", c);
   state.sent.set(`game|${c.game.id}`, Date.now());
   state.lastAlertAt = new Date().toISOString();
   await saveMemory();
@@ -1482,15 +1519,27 @@ async function lastFive(c) {
         value: cols.reduce((sum, i) => sum + Number(e.stats?.[i]), 0),
       }))
       .filter((x) => Number.isFinite(x.date) && Number.isFinite(x.value))
-      .sort((a, b) => b.date - a.date)
-      .slice(0, 5);
+      .sort((a, b) => b.date - a.date);
+    const season = games.map((x) => x.value);
+    games.splice(5);
     if (!games.length) return null;
-    const hits = games.filter((x) => (c.name === "Over" ? x.value > c.point : x.value < c.point)).length;
-    return { hits, total: games.length, values: games.map((x) => x.value) };
+    const ok = (v) => (c.name === "Over" ? v > c.point : v < c.point);
+    const hits = games.filter((x) => ok(x.value)).length;
+    const ten = season.slice(0, 10);
+    return { hits, ten: ten.filter(ok).length, tenTotal: ten.length, average: season.reduce((a, b) => a + b, 0) / season.length, total: games.length, values: games.map((x) => x.value) };
   } catch (e) {
     console.error(`Gamelog ${c.description}: ${e.message}`);
     return null;
   }
+}
+
+// Un prop solo sale si no es una racha corta: 4 de los últimos 5, 7 de los últimos 10 y el promedio de la temporada
+// del lado correcto. Sin historial no se manda.
+async function solidForm(c) {
+  if (!c.isProp) return { ok: true, form: undefined };
+  const f = await lastFive(c);
+  const ok = Boolean(f) && f.total === 5 && f.hits >= 4 && f.tenTotal === 10 && f.ten >= 7 && (c.name === "Over" ? f.average > c.point : f.average < c.point);
+  return { ok, form: f };
 }
 
 async function formText(c, form) {
@@ -1514,8 +1563,8 @@ async function sendStyle(stylePool) {
     if (state.styleCount >= STYLE_MAX_PER_DAY || state.units + STYLE_UNITS > DAILY_MAX_UNITS) break;
     if (Date.parse(c.game.commence_time) - Date.now() < MIN_LEAD_MIN * 60000) continue;
     if (Date.now() - (state.sent.get(`game|${c.game.id}`) || 0) < COOLDOWN_MIN * 60000) continue;
-    const form = await lastFive(c);
-    if (form && form.hits * 5 < form.total * 3) continue;
+    const { ok, form } = await solidForm(c);
+    if (!ok) continue;
     const res = await sendTelegram(
       `<b>CazaMomios ESTILO REFERENCIA (Over de jugador)</b>\n` +
         `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b>\n` +
@@ -1533,6 +1582,7 @@ async function sendStyle(stylePool) {
     if (!res.ok) continue;
     state.styleCount++;
     state.units += STYLE_UNITS;
+    await bookAlert("E", c);
     state.sent.set(`game|${c.game.id}`, Date.now());
     state.lastAlertAt = new Date().toISOString();
     await saveMemory();
