@@ -444,7 +444,7 @@ async function buildSoccer(sport) {
       id: String(g.id), event: `${g.away.displayName} @ ${g.home.displayName}`,
       regular: /FULL_TIME/.test(g.status), // con tiempo extra los datos no son de 90 minutos
       hg: goal(g.score.home), ag: goal(g.score.away),
-      corners: st?.corners ?? null, cards: st?.cards ?? null, fouls: st?.fouls ?? null, sot: st?.sot ?? null, shots,
+      corners: st?.corners ?? null, cards: st?.cards ?? null, fouls: st?.fouls ?? null, sot: st?.sot ?? null, red: st?.raw?.[1] ?? 0, shots,
     };
   }));
   const schedules = new Map();
@@ -505,7 +505,7 @@ async function finalBox(sport, g) {
       const labels = group.labels || group.names || [];
       const col = (l) => labels.indexOf(l);
       // NBA: PTS, REB, AST. NFL: YDS de cada categoría
-      const want = sport.key === "basketball_nba" ? { pts: col("PTS"), reb: col("REB"), ast: col("AST") }
+      const want = sport.key === "basketball_nba" ? { pts: col("PTS"), reb: col("REB"), ast: col("AST"), min: col("MIN") }
         : { passing: { pass: col("YDS") }, rushing: { rush: col("YDS") }, receiving: { rec: col("YDS") } }[group.name];
       if (!want) continue;
       for (const a of group.athletes || []) {

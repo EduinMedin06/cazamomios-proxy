@@ -980,7 +980,7 @@ async function loadMemory() {
 
 // Va en un segundo mensaje de Telegram. El fijado guarda su número; al reiniciar se lee reenviándolo un instante.
 const BOOK_TAG = "CazaMomios · registro de picks (no borrar)";
-const book = { loaded: false, messageId: null, saved: "", pending: [], week: {}, all: {}, weekKey: null, error: null };
+const book = { loaded: false, messageId: null, saved: "", pending: [], week: {}, all: {}, weekKey: null, why: {}, error: null };
 const BOOK_LABEL = {
   X: "⭐ Estrellas", R: "🏆 Resultado", G: "⚽ Goles", B: "🥅 Ambos anotan", C: "🚩 Córners", T: "🟨 Tarjetas",
   V: "✅ NBA/NFL verificadas", M: "🔸 NBA/NFL mejor disponible", E: "🔹 NBA/NFL estilo referencia",
@@ -988,7 +988,75 @@ const BOOK_LABEL = {
 };
 const BOOK_CODE = { h2h: "R", double_chance: "R", totals: "G", both_teams_to_score: "B", total_corners: "C", total_cards: "T", total_fouls: "F", total_shots_on_target: "S" };
 
-// [apartado, selección, línea, probabilidad en %]
+/* ---------- Aprendizaje: compara lo esperado con lo que pasó y se corrige ---------- */
+
+// Además de lo enviado, anota en silencio picks de NBA/NFL que no mandó, para aprender más rápido
+const SILENT_LABEL = { m: "Favoritos NBA/NFL", p: "Jugadores constantes", q: "Jugadores en racha o irregulares" };
+const LEARN_MIN = num("LEARN_MIN", 20); // con menos picks no se cambia nada: sería reaccionar a la suerte
+const bandOf = (pct) => (pct < 60 ? "~50" : pct < 70 ? "~60" : pct < 80 ? "~70" : "~80");
+const bandName = (k) => ({ "~50": "50 a 59%", "~60": "60 a 69%", "~70": "70 a 79%", "~80": "80% o más" })[k];
+
+// En pausa si acierta claramente menos de lo esperado (unas 1.5 desviaciones). Se sigue anotando y vuelve sola si se recupera
+function underperforms(key, min = LEARN_MIN) {
+  const t = book.all[key];
+  if (!t || t[1] < min) return false;
+  const exp = t[2] / 100, avg = exp / t[1];
+  return (t[0] - exp) / Math.sqrt(t[1] * Math.max(0.05, avg * (1 - avg))) < -1.5;
+}
+const isPaused = (code, prob) => underperforms(code) || underperforms(bandOf(Math.round(prob * 100)), LEARN_MIN * 1.5);
+
+// Probabilidad corregida con la experiencia. Con pocos picks casi no se mueve
+function tuned(prob, code) {
+  const t = book.all[code];
+  if (!t || t[1] < LEARN_MIN) return prob;
+  return Math.min(0.95, Math.max(0.05, prob + (t[0] - t[2] / 100) / (t[1] + 30)));
+}
+
+const learnedLines = () => [
+  ...["~50", "~60", "~70", "~80"].filter((k) => book.all[k]?.[1]).map((k) => {
+    const [h, n, p] = book.all[k];
+    return `${bandName(k)}: acertó <b>${h} de ${n}</b> (${Math.round((h / n) * 100)}%, se esperaba ${Math.round(p / n)}%)${underperforms(k, LEARN_MIN * 1.5) ? " ⏸ en pausa" : ""}`;
+  }),
+  ...Object.keys(SILENT_LABEL).filter((k) => book.all[k]?.[1]).map((k) => `${SILENT_LABEL[k]} (solo observados): ${book.all[k][0]} de ${book.all[k][1]}`),
+  ...Object.keys(BOOK_LABEL).filter((k) => underperforms(k)).map((k) => `⏸ ${BOOK_LABEL[k]}: en pausa, acierta menos de lo esperado`),
+];
+
+const WHY = { near: "por muy poco", min: "jugó pocos minutos", rout: "el partido fue paliza", red: "hubo expulsión", under: "rindió menos de lo esperado" };
+function whyMissed([code, sel, point], r) {
+  if ("VMEmpq".includes(code)) {
+    const [kind, , player] = sel.split(":");
+    const margin = Math.abs(r.hg - r.ag);
+    if (kind === "ml" || kind === "sp") return margin <= 3 ? "near" : "under";
+    const row = r.box?.[player] || {};
+    const v = kind === "pra" ? row.pts + row.reb + row.ast : row[kind];
+    if (Number.isFinite(row.min) && row.min < 20) return "min";
+    if (Math.abs(v - point) <= (["pass", "rush", "rec"].includes(kind) ? 5 : 1.5)) return "near";
+    return margin >= 20 ? "rout" : "under";
+  }
+  if (r.red) return "red";
+  const v = { G: r.hg + r.ag, C: r.corners, T: r.cards, F: r.fouls, S: r.sot }[code];
+  return Number.isFinite(v) && Math.abs(v - point) <= 1 ? "near" : "under";
+}
+
+function describePick([code, sel, point], r) {
+  const [away = "Visitante", home = "Local"] = (r.event || "").split(" @ ");
+  const title = (s) => s.replace(/(^|\s)\S/g, (x) => x.toUpperCase());
+  if ("VME".includes(code)) {
+    const [kind, side, player] = sel.split(":");
+    if (kind === "ml") return `Gana ${side === "H" ? home : away}`;
+    if (kind === "sp") return `${side === "H" ? home : away} ${point > 0 ? "+" : ""}${point}`;
+    const row = r.box?.[player] || {};
+    const label = { pts: "puntos", reb: "rebotes", ast: "asistencias", pra: "pts+reb+ast", pass: "yds de pase", rush: "yds de carrera", rec: "yds recibidas" }[kind];
+    return `${title(player)} ${side === "O" ? "más" : "menos"} de ${point} ${label} (hizo ${kind === "pra" ? row.pts + row.reb + row.ast : row[kind]})`;
+  }
+  if (code === "P") return `${title(sel.slice(1))} ${point}+ ${sel[0] === "1" ? "al arco" : "tiros"} (hizo ${r.shots[sel.slice(1)][Number(sel[0])]})`;
+  if (code === "R") return `Gana ${sel[0] === "H" ? home : away}${sel.endsWith("X") ? " o empate" : ""}`;
+  if (code === "B") return `Ambos anotan: ${sel === "Y" ? "Sí" : "No"}`;
+  const [value, label] = { G: [r.hg + r.ag, "goles"], C: [r.corners, "córners"], T: [r.cards, "tarjetas"], F: [r.fouls, "faltas"], S: [r.sot, "tiros al arco"] }[code];
+  return `${sel === "O" ? "Más" : "Menos"} de ${point} ${label} (hubo ${value})`;
+}
+
+// [apartado, selección, línea, probabilidad en %, 1 si solo se observa]
 function bookPick(c, game) {
   const pct = Math.round(c.pMed * 100);
   const code = BOOK_CODE[c.marketKey];
@@ -1001,15 +1069,46 @@ const BOOK_STAT = {
   player_points: "pts", player_rebounds: "reb", player_assists: "ast", player_points_rebounds_assists: "pra",
   player_pass_yds: "pass", player_rush_yds: "rush", player_reception_yds: "rec",
 };
-async function bookAlert(code, c) {
+async function bookAlert(code, c, silent = false) {
   if (!c.ctx?.espnId || isSoccer(c.ctx.sport)) return;
   const side = c.name === c.game.home_team ? "H" : "A";
   const sel = c.isProp ? `${BOOK_STAT[c.marketKey]}:${c.name[0]}:${norm(c.description)}` : `${c.marketKey === "h2h" ? "ml" : "sp"}:${side}`;
-  const pick = [code, sel, c.point ?? 0, Math.round(c.pMed * 100)];
+  const pick = [code, sel, c.point ?? 0, Math.round(c.pMed * 100), ...(silent ? [1] : [])];
   const same = book.pending.find((m) => m.i === c.ctx.espnId);
+  if (same?.p.some((x) => x[0] === code && x[1] === sel)) return;
   if (same) same.p.push(pick);
   else book.pending.push({ i: c.ctx.espnId, t: Math.round(Date.parse(c.game.commence_time) / 60000), p: [pick] });
   await saveBook();
+}
+
+// Una vez por partido de NBA/NFL: el favorito, un jugador constante y uno irregular, solo para aprender
+const observed = new Set();
+async function observe(candidates) {
+  const games = new Map();
+  for (const c of candidates) {
+    if (isSoccer(c.ctx?.sport) || !c.ctx?.espnId) continue;
+    if (!games.has(c.ctx.espnId)) games.set(c.ctx.espnId, []);
+    games.get(c.ctx.espnId).push(c);
+  }
+  for (const [id, list] of games) {
+    if (observed.has(id) || book.pending.find((m) => m.i === id)?.x) continue;
+    const left = Date.parse(list[0].game.commence_time) - Date.now();
+    const props = list.filter((c) => c.isProp).sort((a, b) => b.pMed - a.pMed).slice(0, 8);
+    if (left > PROPS_WINDOW_HOURS * 3600e3 || (!props.length && left > 45 * 60000)) continue;
+    observed.add(id);
+    const fav = list.filter((c) => c.marketKey === "h2h").sort((a, b) => b.pMed - a.pMed)[0];
+    if (fav) await bookAlert("m", fav, true);
+    let steady = false, streaky = false;
+    for (const c of props) {
+      if (steady && streaky) break;
+      const { ok, form } = await solidForm(c);
+      if (!form) continue;
+      if (ok && !steady) { steady = true; await bookAlert("p", c, true); }
+      if (!ok && !streaky) { streaky = true; await bookAlert("q", c, true); }
+    }
+    const entry = book.pending.find((m) => m.i === id);
+    if (entry) entry.x = 1;
+  }
 }
 
 function gradeAlert([, sel, point], r) {
@@ -1027,7 +1126,7 @@ function gradeAlert([, sel, point], r) {
 // true / false / null (no se puede calificar)
 function gradePick([code, sel, point, pct], r) {
   if (!r.regular || r.hg === null || r.ag === null) return null;
-  if ("VME".includes(code)) return gradeAlert([code, sel, point, pct], r);
+  if ("VMEmpq".includes(code)) return gradeAlert([code, sel, point, pct], r);
   if (code === "P") {
     const v = r.shots?.[sel.slice(1)];
     return v ? v[Number(sel[0])] >= point : null;
@@ -1054,19 +1153,32 @@ const addTo = (totals, code, hit, pct) => {
   t[0] += hit ? 1 : 0; t[1]++; t[2] += pct;
 };
 
-function gradePending(results) {
+async function gradePending(results) {
+  const reports = [];
   book.pending = book.pending.filter((m) => {
     const r = (results || []).find((x) => x.id === m.i);
     if (!r) return Date.now() / 60000 - m.t < 5 * 1440; // aplazado o sin datos: se descarta a los 5 días
+    const lines = [];
     for (const p of m.p) {
       const hit = gradePick(p, r);
       if (hit === null) continue;
-      for (const totals of [book.week, book.all]) addTo(totals, p[0], hit, p[3]);
+      const silent = p[4] === 1;
+      addTo(book.all, p[0], hit, p[3]);
+      if (!"mpq".includes(p[0])) addTo(book.all, bandOf(p[3]), hit, p[3]);
+      if (silent) continue;
+      addTo(book.week, p[0], hit, p[3]);
+      const why = hit ? null : whyMissed(p, r);
+      if (why) book.why[why] = (book.why[why] || 0) + 1;
+      lines.push(`${hit ? "✅" : "❌"} ${esc(describePick(p, r))}${why ? ` · ${WHY[why]}` : ""}`);
     }
+    if (lines.length) reports.push(`<b>📋 ${esc(r.event || "Partido")}</b> (${r.ag}-${r.hg})\n${lines.join("\n")}`);
     const star = m.s && gradePick(m.s, r);
     if (typeof star === "boolean") for (const totals of [book.week, book.all]) addTo(totals, "X", star, m.s[3]);
     return false;
   });
+  if (!reports.length) return;
+  await saveBook(); // primero se guarda, para no calificar dos veces si algo falla al avisar
+  for (let i = 0; i < reports.length; i += 6) await sendTelegram(reports.slice(i, i + 6).join("\n\n"));
 }
 
 const bookLines = (totals) => Object.keys(BOOK_LABEL).filter((k) => totals[k]?.[1])
@@ -1079,7 +1191,7 @@ async function weeklySummary() {
   if (book.weekKey === key || hour < 9) return;
   const lines = bookLines(book.week);
   if (lines.length) {
-    const res = await sendTelegram(`<b>📊 Resumen de la semana</b>\n\n${lines.join("\n")}\n\n<b>Desde que empezó el registro</b>\n${bookLines(book.all).join("\n")}\n\nCon menos de 20 picks en un apartado, todavía puede ser suerte`);
+    const res = await sendTelegram(`<b>📊 Resumen de la semana</b>\n\n${lines.join("\n")}\n\n<b>Desde que empezó el registro</b>\n${bookLines(book.all).join("\n")}\n\n<b>🧠 Lo que va aprendiendo</b>\n${learnedLines().join("\n")}${Object.keys(book.why).length ? `\nPor qué falló: ${Object.entries(book.why).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${WHY[k]} (${n})`).join(", ")}` : ""}\n\nCon menos de ${LEARN_MIN} picks no cambia nada, todavía puede ser suerte`);
     if (!res.ok) return;
   }
   book.week = {};
@@ -1094,7 +1206,7 @@ async function loadBook() {
       await tgCall("deleteMessage", { message_id: copy.message_id }).catch(() => {});
       if (!copy.text?.startsWith(BOOK_TAG)) throw new Error("mensaje inesperado");
       const d = JSON.parse(copy.text.slice(BOOK_TAG.length));
-      Object.assign(book, { saved: copy.text, week: d.week || {}, all: d.all || {}, weekKey: d.weekKey || null });
+      Object.assign(book, { saved: copy.text, week: d.week || {}, all: d.all || {}, why: d.why || {}, weekKey: d.weekKey || null });
       book.pending.push(...(d.pending || []).filter((m) => !book.pending.some((x) => x.i === m.i)));
     }
     book.loaded = true;
@@ -1108,8 +1220,14 @@ async function loadBook() {
 
 async function saveBook() {
   if (!book.loaded || !TG_TOKEN || !TG_CHAT_ID) return;
-  const make = () => `${BOOK_TAG}\n${JSON.stringify({ weekKey: book.weekKey, week: book.week, all: book.all, pending: book.pending })}`;
-  while (make().length > 4000 && book.pending.length) book.pending.shift(); // límite de Telegram
+  const make = () => `${BOOK_TAG}\n${JSON.stringify({ weekKey: book.weekKey, week: book.week, all: book.all, why: book.why, pending: book.pending })}`;
+  // Límite de Telegram: primero se sueltan los que solo se observan
+  while (make().length > 4000 && book.pending.length) {
+    const quiet = book.pending.findLast((m) => m.p.some((x) => x[4] === 1));
+    if (!quiet) { book.pending.shift(); continue; }
+    quiet.p = quiet.p.filter((x) => x[4] !== 1);
+    if (!quiet.p.length) book.pending = book.pending.filter((m) => m !== quiet);
+  }
   const text = make();
   if (text === book.saved || (!book.messageId && !book.pending.length)) return;
   try {
@@ -1167,6 +1285,8 @@ async function sendAlerts(candidates) {
     if (now - (state.sent.get(gameKey) || 0) < COOLDOWN_MIN * 60000) continue;
 
     if (!(await solidForm(c)).ok) continue;
+    if (isPaused("V", c.pMed)) { await bookAlert("V", c, true); continue; }
+    if (toDecimal(c.best.price) * tuned(c.pMed, "V") - 1 < c.minEdge / 100) continue;
 
     // Sin reporte de lesiones se arriesga lo mínimo
     const wanted = c.ctx?.injuriesKnown === false ? 0.5 : unitsFor(c.edgePct);
@@ -1176,7 +1296,7 @@ async function sendAlerts(candidates) {
       break;
     }
 
-    const minAccept = toAmerican((1 + c.minEdge / 100) / c.pMed);
+    const minAccept = toAmerican((1 + c.minEdge / 100) / tuned(c.pMed, "V"));
     const when = new Intl.DateTimeFormat("es-MX", {
       timeZone: TZ, weekday: "short", hour: "2-digit", minute: "2-digit",
     }).format(new Date(c.game.commence_time));
@@ -1384,18 +1504,22 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   const resent = Boolean(lineup) && state.sent.has(`final|${game.id}`); // ya se había mandado: no se cuenta el monto otra vez
   if (state.sent.has(key)) return 0;
   const all = buildCandidates(books, true);
-  const star = passed.filter((c) => !(c.marketKey === "totals" && c.point < 1) && c.name !== DC_ANY && !weakened(game, ctx, lineup, c)).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
+  const bestStar = passed.filter((c) => !isPaused(BOOK_CODE[c.marketKey], c.pMed)).filter((c) => !(c.marketKey === "totals" && c.point < 1) && c.name !== DC_ANY && !weakened(game, ctx, lineup, c)).sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct)[0];
+  const star = underperforms("X") ? undefined : bestStar; // en pausa se sigue calificando, sin mandarla
   const rows = [], briefRows = [], missing = [], log = [];
   for (const [market, title] of FICHA) {
     // Si la estrella es de resultado, esa es la única línea de resultado
     const c = market === "result" && star && ["h2h", "double_chance"].includes(star.marketKey)
       ? { ...star, hist: soccerHits(ctx, star, game) } : fichaPick(all, market, ctx, game);
     if (!c) { missing.push(title.replace(/^\S+ /, "")); continue; }
+    const code = BOOK_CODE[c.marketKey];
+    if (isPaused(code, c.pMed)) { log.push([...bookPick(c, game), 1]); continue; } // se observa sin mandarlo
     log.push(bookPick(c, game));
-    briefRows.push(`${title}: <b>${esc(fichaName(c))}</b> (mín. ${fmtOdds(toAmerican(1 / c.pMed))})`);
+    briefRows.push(`${title}: <b>${esc(fichaName(c))}</b> (mín. ${fmtOdds(toAmerican(1 / tuned(c.pMed, code)))})`);
     rows.push(`${title}: <b>${esc(fichaName(c))}</b> · ${(c.pMed * 100).toFixed(0)}% · mínimo ${fmtOdds(toAmerican(1 / c.pMed))}${c.hist ? ` · recientes ${c.hist.hits}/${c.hist.total}` : ""}`);
   }
-  const shots = playerShots(books, ctx, lineup);
+  const allShots = playerShots(books, ctx, lineup);
+  const shots = underperforms("P") ? [] : allShots;
   // Con pocos mercados publicados se espera al siguiente ciclo; con mercados y sin respaldo, se dice
   if (new Set(all.map((c) => c.marketKey)).size < 2) return 0;
   if (!shots.length) missing.push("Tiros por jugador");
@@ -1433,9 +1557,9 @@ async function sendFicha(game, ctx, books, passed, lineup) {
   state.sent.set(key, Date.now());
   if (canStake && !resent) state.units += 0.5;
   if (lineup && ctx.espnId) {
-    log.push(...shots.map((x) => ["P", `${x.kind}${norm(x.player)}`, x.n, Math.round(x.implied * 100)]));
+    log.push(...allShots.map((x) => ["P", `${x.kind}${norm(x.player)}`, x.n, Math.round(x.implied * 95), ...(shots.length ? [] : [1])]));
     book.pending = book.pending.filter((m) => m.i !== ctx.espnId);
-    book.pending.push({ i: ctx.espnId, t: Math.round(Date.parse(game.commence_time) / 60000), p: log, ...(star ? { s: bookPick(star, game) } : {}) });
+    book.pending.push({ i: ctx.espnId, t: Math.round(Date.parse(game.commence_time) / 60000), p: log, ...(bestStar ? { s: bookPick(bestStar, game) } : {}) });
     await saveBook();
   }
   state.lastAlertAt = new Date().toISOString();
@@ -1450,7 +1574,12 @@ async function sendFallback(pool) {
     .filter((x) => Date.parse(x.game.commence_time) - Date.now() >= MIN_LEAD_MIN * 60000)
     .sort((a, b) => b.pMed - a.pMed || b.edgePct - a.edgePct || b.score - a.score);
   let c = null;
-  for (const x of ranked.slice(0, 15)) if ((await solidForm(x)).ok) { c = x; break; }
+  for (const x of ranked.slice(0, 15)) {
+    if (!(await solidForm(x)).ok) continue;
+    if (isPaused("M", x.pMed)) { await bookAlert("M", x, true); break; } // en pausa: solo se observa el mejor
+    c = x;
+    break;
+  }
   if (!c) return 0;
   const units = Math.min(FALLBACK_UNITS, DAILY_MAX_UNITS);
   const level = c.pMed >= 0.65 ? "ALTA" : "MEDIA";
@@ -1583,6 +1712,7 @@ async function sendStyle(stylePool) {
     if (Date.now() - (state.sent.get(`game|${c.game.id}`) || 0) < COOLDOWN_MIN * 60000) continue;
     const { ok, form } = await solidForm(c);
     if (!ok) continue;
+    if (isPaused("E", c.pMed)) { await bookAlert("E", c, true); continue; }
     const res = await sendTelegram(
       `<b>CazaMomios ESTILO REFERENCIA (Over de jugador)</b>\n` +
         `<b>${esc(c.game.away_team)} @ ${esc(c.game.home_team)}</b>\n` +
@@ -1817,7 +1947,7 @@ async function scanLoop() {
     const { items, results } = await loadFeed();
     await loadBook();
     if (book.loaded) {
-      gradePending(results);
+      await gradePending(results);
       await weeklySummary();
     }
     const now = Date.now();
@@ -1886,6 +2016,7 @@ async function scanLoop() {
     if (!stats.sent) stats.fallbackSent = await sendFallback(pool);
     stats.pool = pool.length;
     stats.styleSent = await sendStyle(stylePool);
+    if (book.loaded) await observe([...candidates, ...pool]);
     state.lastCycle = stats;
     if (stats.games || stats.priced) state.lastOddsCycle = { at: new Date().toISOString(), ...stats };
     console.log(`Ciclo: ${JSON.stringify(stats)}`);
@@ -1910,7 +2041,7 @@ const requireAdmin = (req, res, next) => {
 app.get("/resultados", (_req, res) => {
   const plain = (t) => Object.fromEntries(Object.keys(BOOK_LABEL).filter((k) => t[k]?.[1])
     .map((k) => [BOOK_LABEL[k], `${t[k][0]} de ${t[k][1]} (${Math.round((t[k][0] / t[k][1]) * 100)}%), se esperaba ${Math.round(t[k][2] / t[k][1])}%`]));
-  res.json({ ok: book.loaded, semana: plain(book.week), total: plain(book.all), partidosPendientes: book.pending.length, error: book.error });
+  res.json({ ok: book.loaded, semana: plain(book.week), total: plain(book.all), aprendizaje: learnedLines().map((x) => x.replace(/<[^>]+>/g, "")), porQueFallo: Object.fromEntries(Object.entries(book.why).map(([k, n]) => [WHY[k], n])), partidosPendientes: book.pending.length, error: book.error });
 });
 
 app.get("/health", (_req, res) => {
